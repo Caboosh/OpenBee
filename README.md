@@ -38,7 +38,7 @@ pip install unicorn pillow
 python3 emulator/menu05.py openbee-vrx.bin menu
 ```
 
-Swap `menu` for `chan`, `scan` or `lock` to run the other checks. Each prints PASS or FAIL lines and takes up to a minute or so. The emulator only imitates the hardware, so test on a real receiver too.
+Swap `menu` for `chan`, `scan`, `lock` or `bars1` to `bars6` to run the other checks. Each prints PASS or FAIL lines and takes up to a minute or so. The emulator only imitates the hardware, so test on a real receiver too.
 
 ### Flashing
 

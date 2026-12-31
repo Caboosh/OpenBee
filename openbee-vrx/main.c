@@ -262,6 +262,8 @@ static const uint16_t mhz[6][8] = {
 static const char bands[] = "ABEFRL";
 static int audio = 1, locked, goggles;     /* goggles: text on a grey page, over the picture when there is one, or off */
 enum { GREY, VIDEO, OFF };
+static int live_bars;                       /* signal bars over the video on the home page: 0 off, 1 near the top, 2 near the bottom */
+static int long_bars;                       /* 0 short, 1 most of the picture's width */
 static uint32_t mute_start;
 static int muting;
 static uint32_t tuned_time;
@@ -397,9 +399,9 @@ static uint8_t osd_read(uint8_t reg)        /* reg has its top bit set; PA7 carr
     return v;
 }
 
-/* Text in the goggles: 30 columns, and 13 rows that fit both picture standards. Pages are built in osd_want, and only
- * cells that changed are sent. The codes are the ones stock sends, for the font already stored in the overlay chip. */
-#define ROWS 13
+/* Text in the goggles: 30 columns, and 13 rows that fit both picture standards (PAL has 16; only
+ * the live bars use those). Pages are built in osd_want, and only cells that changed are sent. The codes are the ones stock sends, for the font already stored in the overlay chip. */
+#define ROWS 16
 #define COLS 30
 static uint8_t osd_want[ROWS * COLS], osd_have[ROWS * COLS];
 static int osd_known[ROWS * COLS / 32 + 1]; /* one bit per cell: what the chip holds is known */
@@ -434,6 +436,18 @@ static void osd_bars(int row)               /* both antennas, same bar pieces as
         for (int i = 0; i < 10; i++) *c++ = i * 10 + 5 <= rssi[n] ? 0xEE : 0xF2;
         *c = 0xF3;
         osd_number(row, 24, (uint32_t)rssi[n], 3);
+    }
+}
+
+/* The live bars: two thin dashed lines, upper antenna above lower, with nothing behind them, so little of the picture is
+ * covered. A dot marks where a full bar ends, and stays on its own when there is no signal. With no reading, nothing shows. */
+static void osd_live_bars(void)
+{
+    int row = live_bars == 1 ? 1 : standard == 2 ? 13 : 10, cells = long_bars ? 25 : 8;
+    if (!rssi_ok) return;
+    for (int n = 0; n < 2; n++, row++) {
+        osd_text(row, 2 + cells - 1, ".");
+        for (int i = 0; i < cells; i++) if (rssi[n] * cells >= 100 * i + 50) osd_text(row, 2 + i, "-");
     }
 }
 
@@ -474,24 +488,32 @@ static void osd_set(int mode)
     osd_write(0, mode == PLAIN ? 0x38 : standard == 2 ? 0x68 : 0x28);
 }
 
+/* visible: a menu or other page is open, and goggle text isn't off */
 static void osd_update(int visible)
 {
-    static uint32_t probe_time, good_time;
+    static uint32_t probe_time, good_time, heard_time;
     uint32_t t = millis();
     if (best_rssi() >= 5) good_time = t;
+    /* After half a minute of silence the next picture may come from another drone, so ask again what it is. Not sooner:
+     * asking resets the chip and leaves it free to swap a weak picture for a plain page, which must not happen in flight. */
+    if (!rssi_ok || best_rssi() >= 5) heard_time = t;
+    if (t - heard_time > 30000) { standard = 0; probe_tries = 0; }
     if (!visible) osd_stay_plain = 0;
-    int mode = !visible || goggles == OFF ? HIDDEN : PLAIN;
+    int mode = visible ? PLAIN : HIDDEN;
     if (mode == PLAIN && goggles == VIDEO && standard && !osd_stay_plain && (osd_mode == LIVE ? t - good_time < 1000 : best_rssi() >= 20))
         mode = LIVE;
     if (mode == PLAIN) osd_stay_plain = 1;  /* don't jump back and forth while a page is open */
+    /* The live bars stay on through a weak or lost signal. Register 0 then differs from video only just in the text bit
+     * and the PAL bit, so the chip passes the video exactly as before, and nothing is switched while flying. */
+    if (!visible && live_bars && standard) mode = LIVE;
     osd_set(mode);
     if (mode != HIDDEN) { osd_send(); return; }
 
     /* Once a new channel has a good signal, ask the chip if the picture is PAL or NTSC. As in stock: reset, wait, read. */
-    if (scanning || goggles == OFF || standard) {
+    if (scanning || (goggles == OFF && !live_bars) || standard) {
         if (probe) { probe = 0; osd_write(0, 0x20); }
     } else if (!probe) {
-        if (probe_tries < 3 && best_rssi() >= 20 && t - tuned_time > 700 + 3000 * (uint32_t)probe_tries) {
+        if (probe_tries < 3 && best_rssi() >= 20 && t - tuned_time > 700 && (!probe_tries || t - probe_time > 4000)) {
             probe = 1; probe_tries++; probe_time = t;
             osd_write(0, 2);
         }
@@ -688,7 +710,7 @@ static void title(const char *t)            /* text cut out of a white bar, cent
 
 static void draw_main(int band, int ch, const char *note)
 {
-    title(locked ? "LOCKED" : "OPENBEE 0.7");
+    title(locked ? "LOCKED" : "OPENBEE 0.9");
     char name[3] = { bands[band], (char)('1' + ch), 0 };
     text(2, 14, name, 4);
     number(60, 15, mhz[band][ch], 4, 2);
@@ -729,22 +751,28 @@ static void draw_scan(int *pick, int follow)
     number(100, 57, SCAN_START + 10 * (POINTS - 1), 4, 1);
 }
 
-static const char *const items[] = { "BAND SCAN", "FINDER", "LOCK", "AUDIO", "GOGGLE TEXT", "EXIT" };
-enum { M_SCAN, M_FINDER, M_LOCK, M_AUDIO, M_GOGGLES, M_EXIT, M_COUNT };
+static const char *const items[] = { "BAND SCAN", "FINDER", "LOCK", "AUDIO", "GOGGLE TEXT", "SIGNAL BARS", "BAR LENGTH", "EXIT" };
+enum { M_SCAN, M_FINDER, M_LOCK, M_AUDIO, M_GOGGLES, M_BARS, M_LENGTH, M_EXIT, M_COUNT };
 static const char *item_value(int i)
 {
-    static const char *const g[] = { "GREY", "VIDEO", "OFF" };
-    return i == M_LOCK ? locked ? "ON" : "OFF" : i == M_AUDIO ? audio ? "ON" : "OFF" : i == M_GOGGLES ? g[goggles] : "";
+    static const char *const g[] = { "GREY", "VIDEO", "OFF" }, *const b[] = { "OFF", "TOP", "BOTTOM" };
+    return i == M_LOCK ? locked ? "ON" : "OFF" : i == M_AUDIO ? audio ? "ON" : "OFF" : i == M_GOGGLES ? g[goggles] : i == M_BARS ? b[live_bars]
+        : i == M_LENGTH ? long_bars ? "LONG" : "SHORT" : "";
 }
 
+#define MENU_LINES 6                        /* what fits on the screen */
 static void draw_menu(int at, const char *note)
 {
     title(note ? note : "MENU");
-    for (int i = 0; i < M_COUNT; i++) {
-        text(4, 14 + i * 8, items[i], 1);
-        text(94, 14 + i * 8, item_value(i), 1);
+    int first = at < MENU_LINES ? 0 : at - MENU_LINES + 1;      /* scroll when the line is further down */
+    for (int i = 0; i < MENU_LINES; i++) {
+        text(4, 14 + i * 8, items[first + i], 1);
+        text(88, 14 + i * 8, item_value(first + i), 1);
     }
+    at -= first;
     for (int y = 13 + at * 8; y < 22 + at * 8; y++) for (int x = 0; x < 128; x++) fb[y / 8 * 128 + x] ^= 1 << (y & 7);
+    box(126, 13, 2, 50, 0);                 /* scroll bar */
+    box(126, 13 + first * 50 / M_COUNT, 2, MENU_LINES * 50 / M_COUNT + 1, 1);
 }
 
 static void draw_finder(void)
@@ -777,11 +805,11 @@ static void osd_channel(int c, const char *note)
 }
 static void osd_menu(int at, const char *note)
 {
-    osd_text(2, 13, "MENU");
+    osd_text(1, 13, "MENU");
     for (int i = 0; i < M_COUNT; i++) {
-        osd_text(4 + i, 5, items[i]);
-        osd_text(4 + i, 19, item_value(i));
-        if (i == at) osd_text(4 + i, 25, "<");
+        osd_text(3 + i, 5, items[i]);
+        osd_text(3 + i, 19, item_value(i));
+        if (i == at) osd_text(3 + i, 25, "<");
     }
     if (note) osd_text(11, 11, note);
 }
@@ -817,14 +845,15 @@ int main(void)
     int band = 0, ch = 0;
     const volatile uint8_t *saved = (const volatile uint8_t *)0x08019000;   /* start on stock's last channel */
     if (saved[0] == 0xA5 && saved[1] < 8 && saved[2] < 6) { ch = saved[1]; band = saved[2]; }
-    int was = load();                       /* our own saved settings win: 0x50 marks ours, then the settings and channel */
+    int was = load();                       /* our own saved settings win: a leading 5 (6 with long bars) marks ours */
     static const uint8_t goggles_from[4] = { GREY, GREY, OFF, VIDEO };      /* 0 and 1 were AUTO and BLANK in 0.5 */
-    if (was >= 0 && was >> 10 == 0x5000 >> 10 && (was & 0x3F) < 48) {
+    if (was >= 0 && (was >> 12 == 5 || was >> 12 == 6) && (was >> 10 & 3) < 3 && (was & 0x3F) < 48) {     /* before 0.8, bits 10 and 11 were 0 */
         band = (was & 0x3F) / 8; ch = was & 7; audio = was >> 6 & 1;
-        locked = was >> 7 & 1; goggles = goggles_from[was >> 8 & 3];
+        locked = was >> 7 & 1; goggles = goggles_from[was >> 8 & 3]; live_bars = was >> 10 & 3;
+        long_bars = was >> 12 == 6;
     }
     tune(mhz[band][ch]);
-#define SETTINGS (0x5000 | (goggles == VIDEO ? 3 : goggles) << 8 | locked << 7 | audio << 6 | (band * 8 + ch))
+#define SETTINGS ((long_bars ? 0x6000 : 0x5000) | live_bars << 10 | (goggles == VIDEO ? 3 : goggles) << 8 | locked << 7 | audio << 6 | (band * 8 + ch))
     int saved_as = SETTINGS;
     uint32_t changed = 0, note_time = 0, choosing = 0, last_beep = 0;
     const char *note = 0;
@@ -853,6 +882,8 @@ int main(void)
                 if (at == M_LOCK) locked = !locked;
                 if (at == M_AUDIO) audio = !audio;
                 if (at == M_GOGGLES) { goggles = (goggles + (k == LEFT ? 2 : 1)) % 3; osd_stay_plain = 0; }
+                if (at == M_BARS) live_bars = (live_bars + (k == LEFT ? 2 : 1)) % 3;
+                if (at == M_LENGTH) long_bars = !long_bars;
             }
             if (k == PRESS && at == M_SCAN) start = 1;
             if (k == PRESS && at == M_FINDER) page = FINDER;
@@ -896,11 +927,13 @@ int main(void)
 
         for (int i = 0; i < 1024; i++) { if (!(i & 63)) uart_poll(); fb[i] = 0; }
         for (int i = 0; i < ROWS * COLS; i++) { if (!(i & 63)) uart_poll(); osd_want[i] = 0; }
-        if (page == SCAN) { draw_scan(&pick, follow); osd_scan(pick, follow); }
-        else if (page == MENU) { draw_menu(at, note); osd_menu(at, note); }
-        else if (page == FINDER) { draw_finder(); osd_text(3, 12, "FINDER"); osd_bars(5); }
-        else { draw_main(band, ch, note); osd_channel(band * 8 + ch, note); }
-        osd_update(page != HOME || choice);
+        int visible = (page != HOME || choice) && goggles != OFF;
+        if (page == SCAN) { draw_scan(&pick, follow); if (visible) osd_scan(pick, follow); }
+        else if (page == MENU) { draw_menu(at, note); if (visible) osd_menu(at, note); }
+        else if (page == FINDER) { draw_finder(); if (visible) { osd_text(3, 12, "FINDER"); osd_bars(5); } }
+        else { draw_main(band, ch, note); if (visible) osd_channel(band * 8 + ch, note); }
+        if (!visible && live_bars) osd_live_bars();
+        osd_update(visible);
         oled_show();
     }
 }

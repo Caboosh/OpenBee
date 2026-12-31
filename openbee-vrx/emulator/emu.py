@@ -132,7 +132,7 @@ class Emu:
     def goggles(s):                             # what the goggles show
         if not s.vm0&8:return []
         D={0:' ',0x0a:'0',0x41:'.',0x49:'-',0x4a:'<',0xed:'[',0xee:'#',0xf2:'_',0xf3:']'};D.update({i:str(i) for i in range(1,10)});D.update({11+i:chr(65+i) for i in range(26)})
-        return [''.join(D.get(c,'?') for c in s.cells[r*30:r*30+30]) for r in range(13)]
+        return [''.join(D.get(c,'?') for c in s.cells[r*30:r*30+30]) for r in range(16)]
     def i2c(s):
         c=s.odr[0x40010800]>>8&1;d=s.odr[0x40010c00]>>4&1
         if c and s.scl:
