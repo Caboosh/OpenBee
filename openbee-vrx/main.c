@@ -1,6 +1,7 @@
 /* Our own firmware for the SpeedyBee 5.8GHz VRX: tuning, signal strength, band scanner, screen and buttons.
- * Main chip: Artery AT32F415. No interrupts, no USB, no flash writes, internal 8 MHz clock.
- * The overlay chip is only told to pass video through. Settings are read from stock's page, never saved. */
+ * Main chip: Artery AT32F415. No interrupts, no USB, internal 8 MHz clock.
+ * The overlay chip is only told to pass video through. Our settings live in the unused
+ * 4 KB between stock's program and stock's settings, so neither stock nor the bootloader is touched. */
 #include <stdint.h>
 #define REG(a) (*(volatile uint32_t *)(a))
 
@@ -39,6 +40,11 @@
 #define UART_DT   REG(0x40004404)
 #define UART_BAUD REG(0x40004408)
 #define UART_CTRL1 REG(0x4000440C)
+
+#define FLASH_UNLOCK REG(0x40022004)
+#define FLASH_STS    REG(0x4002200C)
+#define FLASH_CTRL   REG(0x40022010)
+#define FLASH_ADDR   REG(0x40022014)
 
 /* ---------- startup ---------- */
 extern uint32_t _stack, _data, _edata, _ldata, _bss, _ebss;
@@ -400,6 +406,77 @@ static void oled_show(void)
     i2c_stop();
 }
 
+/* ---------- saved settings ----------
+ * Two sectors, at 0x08018000 and 0x08018800. Stock's program ends below the first; its settings start after the second.
+ * Each save goes in the next empty slot. When a sector is full, the other is erased and used, so the last good save
+ * always survives a power cut. These functions take a sector and slot number, never an address, so they can't reach
+ * the bootloader, the program or stock's settings. */
+#define SLOTS 128                           /* 1 KB per sector: works with 1 KB and 2 KB sector chips */
+struct slot { uint16_t seq, value, not_seq, not_value; };
+static volatile struct slot *slot_at(int sector, int n)
+{
+    return (volatile struct slot *)(0x08018000u + ((uint32_t)sector & 1) * 0x800 + ((uint32_t)n & (SLOTS - 1)) * 8);
+}
+static int newest_sector, newest_slot = -1; /* -1: nothing saved */
+static uint16_t newest_seq;
+
+static int slot_good(volatile struct slot *p)
+{
+    return (uint16_t)~p->seq == p->not_seq && (uint16_t)~p->value == p->not_value;
+}
+static int slot_empty(volatile struct slot *p)
+{
+    return p->seq == 0xFFFF && p->value == 0xFFFF && p->not_seq == 0xFFFF && p->not_value == 0xFFFF;
+}
+
+static int load(void)                       /* the last saved value, or -1 */
+{
+    int value = -1;
+    for (int s = 0; s < 2; s++) for (int n = 0; n < SLOTS; n++) {
+        volatile struct slot *p = slot_at(s, n);
+        if (!slot_good(p) || (value >= 0 && (int16_t)(p->seq - newest_seq) <= 0)) continue;
+        newest_sector = s; newest_slot = n; newest_seq = p->seq; value = p->value;
+    }
+    return value;
+}
+
+static void flash_wait(void) { uint32_t t = millis(); while ((FLASH_STS & 1) && millis() - t < 500) {} }
+
+static void slot_put(volatile uint16_t *to, uint16_t v)
+{
+    FLASH_CTRL = 1;                         /* program */
+    *to = v;
+    flash_wait();
+    FLASH_CTRL = 0;
+}
+
+static int save(uint16_t value)             /* 1 if it reads back correctly */
+{
+    int s = newest_sector, n = newest_slot + 1;
+    while (n < SLOTS && !slot_empty(slot_at(s, n))) n++;        /* skip a slot spoiled by a power cut */
+    FLASH_UNLOCK = 0x45670123;
+    FLASH_UNLOCK = 0xCDEF89AB;
+    FLASH_STS = 0x34;                       /* clear old error flags */
+    if (n == SLOTS) {
+        s ^= 1; n = 0;
+        FLASH_CTRL = 2;                     /* erase one sector */
+        FLASH_ADDR = (uint32_t)slot_at(s, 0);
+        FLASH_CTRL = 2 | 1 << 6;
+        flash_wait();
+        FLASH_CTRL = 0;
+    }
+    volatile struct slot *p = slot_at(s, n);
+    uint16_t seq = newest_seq + 1;
+    if (slot_empty(p)) {
+        slot_put(&p->seq, seq); slot_put(&p->value, value);
+        slot_put(&p->not_seq, (uint16_t)~seq); slot_put(&p->not_value, (uint16_t)~value);
+    }
+    FLASH_CTRL = 1 << 7;                    /* lock again */
+    if (!slot_good(p) || p->seq != seq || p->value != value) return 0;
+    newest_sector = s; newest_slot = n; newest_seq = seq;
+    return 1;
+}
+
 /* ---------- drawing ---------- */
 static void px(int x, int y, int on)
 {
@@ -467,14 +544,14 @@ static void title(int x, const char *t)     /* text cut out of a white bar */
     }
 }
 
-static void draw_main(int band, int ch)
+static void draw_main(int band, int ch, const char *note)
 {
-    title(22, "CUSTOM VRX 0.3");
+    title(22, "CUSTOM VRX 0.4");
     char name[3] = { bands[band], (char)('1' + ch), 0 };
     text(2, 14, name, 4);
     number(60, 15, mhz[band][ch], 4, 2);
     text(110, 22, "MHZ", 1);
-    text(60, 34, audio ? "AUDIO ON" : "AUDIO OFF", 1);
+    text(60, 34, note ? note : audio ? "AUDIO ON" : "AUDIO OFF", 1);
     for (int n = 0; n < 2; n++) {           /* one signal bar per antenna */
         int y = 46 + n * 10;
         text(0, y, n ? "L" : "U", 1);
@@ -530,7 +607,12 @@ int main(void)
     int band = 0, ch = 0;
     const volatile uint8_t *saved = (const volatile uint8_t *)0x08019000;   /* start on stock's last channel */
     if (saved[0] == 0xA5 && saved[1] < 8 && saved[2] < 6) { ch = saved[1]; band = saved[2]; }
+    int was = load();                       /* our own saved settings win: 0x50 marks ours, then audio, then the channel */
+    if (was >= 0 && was >> 8 == 0x50 && (was & 0x3F) < 48) { band = (was & 0x3F) / 8; ch = was & 7; audio = was >> 6 & 1; }
     tune(mhz[band][ch]);
+    int saved_as = 0x5000 | audio << 6 | (band * 8 + ch);
+    uint32_t changed = 0, note_time = 0;
+    const char *note = 0;
 
     int pick = 0, follow = 1;               /* scanner: chosen channel, and whether it follows the strongest */
     for (;;) {
@@ -551,11 +633,18 @@ int main(void)
             if (k == HOLD)  { pick = band * 8 + ch; follow = 1; scan_begin(); }
             else if (k != NONE && k != PRESS) tune(mhz[band][ch]);
         }
-        if (k != NONE) beep();
+        if (k != NONE) { beep(); changed = millis(); }
         audio_update();
+        int want = 0x5000 | audio << 6 | (band * 8 + ch);
+        if (!scanning && want != saved_as && millis() - changed >= 2000) {      /* wait until the choice has settled */
+            note = save((uint16_t)want) ? "SAVED" : "NOT SAVED";
+            saved_as = want;                /* one try per change */
+            note_time = millis();
+        }
+        if (note && millis() - note_time > 1500) note = 0;
         if (!scanning) rssi_update();
         for (int i = 0; i < 1024; i++) { if (!(i & 63)) uart_poll(); fb[i] = 0; }
-        if (scanning) draw_scan(&pick, follow); else draw_main(band, ch);
+        if (scanning) draw_scan(&pick, follow); else draw_main(band, ch, note);
         oled_show();
     }
 }
