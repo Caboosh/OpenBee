@@ -1,0 +1,8 @@
+using System; using System.IO; using System.Linq; using System.Collections.Generic; using VrxUpdater;
+class P { static string L(int a,int t,params byte[] d){ var b=new List<byte>{(byte)d.Length,(byte)(a>>8),(byte)a,(byte)t}; b.AddRange(d); b.Add((byte)-b.Sum(x=>x)); return ":"+string.Concat(b.Select(x=>x.ToString("X2"))); }
+ static void T(string n,bool ok,params string[] l){ string r; try{ var f=FirmwareImage.Parse(l); r="accepted "+f.Data.Length; if(!ok) r="BAD "+r;}catch(FirmwareException e){ r=(ok?"BAD ":"refused: ")+e.Message;} Console.WriteLine(n+" -> "+r); }
+ static void Main(string[] a){ var up=L(0,4,8,0); var v=L(0x5000,0,0,0x7C,0,0x20,0x05,0x50,0,8); var e=L(0,1);
+ T("good",true,up,v,e); T("bootloader",false,up,L(0x4C00,0,1,2,3,4),v,e); T("settings",false,up,v,L(0x8000,0,1),e.Replace("x","")); T("wrong base",false,L(0,4,8,1),v,e); T("no upper",false,v,e);
+ T("crosses end",false,up,v,L(0x5010,0,1),L(0,4,8,1),L(0x7FFF,0,1,2),e); T("no end",false,up,v); T("checksum",false,up,v.Substring(0,v.Length-1)+"0",e); T("cut",false,up,v.Substring(0,12),e); T("empty",false); T("binary",false,"MZ\0\0garbage"); T("twice",false,up,v,v,e); T("not a program",false,up,L(0x5000,0,1,2,3,4,5,6,7,8),e); T("after end",false,up,v,e,v); T("segment",false,L(0,2,0x08,0),v,e);
+ foreach(var p in Directory.GetFiles("/mnt/project-files/firmware","*.hex")) { var f=FirmwareImage.Load(p); Console.WriteLine(Path.GetFileName(p)+" "+f.ProgramSize); }
+ Console.WriteLine(string.Join(" ",MainForm.Order(new[]{"custom-vrx-0.9.hex","speedybee-vrx-stock-20221214.hex","custom-vrx-0.10.hex","custom-vrx-0.7.hex"}))); } }

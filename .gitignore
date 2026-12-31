@@ -1,0 +1,12 @@
+# Firmware build output
+*.elf
+*.bin
+*.hex
+
+# Updater build output
+bin/
+obj/
+out/
+
+# Python
+__pycache__/

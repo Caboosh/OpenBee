@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>VRX-Updater</AssemblyName>
+    <RootNamespace>VrxUpdater</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>Custom VRX updater</Product>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <LangVersion>latest</LangVersion>
+    <DebugType>none</DebugType>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="FirmwareImage.cs;Flasher.cs;HidLink.cs;MainForm.cs;Program.cs" />
+    <Reference Include="System.Windows.Forms;System.Drawing" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
