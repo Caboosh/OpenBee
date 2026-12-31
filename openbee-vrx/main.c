@@ -151,7 +151,7 @@ static uint32_t adc_read(void)
     return ADC_ODT & 0xFFF;
 }
 
-enum { NONE, PRESS, RIGHT, LEFT, UP, DOWN, HOLD };
+enum { NONE, PRESS, RIGHT, LEFT, UP, DOWN, HOLD, LONG };
 
 static int decode(uint32_t v)               /* voltage windows from the stock firmware */
 {
@@ -194,6 +194,7 @@ static void poll(void)
         if (k != NONE && k != PRESS) push(k);
     }
     if (held == PRESS && !long_done && millis() - since >= 700) { long_done = 1; push(HOLD); }
+    if (held == PRESS && long_done == 1 && millis() - since >= 3000) { long_done = 2; push(LONG); }
     scan_step();
 }
 
@@ -687,7 +688,7 @@ static void title(const char *t)            /* text cut out of a white bar, cent
 
 static void draw_main(int band, int ch, const char *note)
 {
-    title("CUSTOM VRX 0.6");
+    title(locked ? "LOCKED" : "CUSTOM VRX 0.7");
     char name[3] = { bands[band], (char)('1' + ch), 0 };
     text(2, 14, name, 4);
     number(60, 15, mhz[band][ch], 4, 2);
@@ -728,7 +729,7 @@ static void draw_scan(int *pick, int follow)
     number(100, 57, SCAN_START + 10 * (POINTS - 1), 4, 1);
 }
 
-static const char *const items[] = { "BAND SCAN", "FINDER", "CHANNEL LOCK", "AUDIO", "GOGGLE TEXT", "EXIT" };
+static const char *const items[] = { "BAND SCAN", "FINDER", "LOCK", "AUDIO", "GOGGLE TEXT", "EXIT" };
 enum { M_SCAN, M_FINDER, M_LOCK, M_AUDIO, M_GOGGLES, M_EXIT, M_COUNT };
 static const char *item_value(int i)
 {
@@ -830,6 +831,7 @@ int main(void)
 
     enum { HOME, MENU, SCAN, FINDER } page = HOME;
     int choice = 0;                         /* on the home page: show the channel page in the goggles for now */
+    int unlocking = 0;
     int at = 0;                             /* menu line */
     int pick = 0, follow = 1;               /* scanner: chosen channel, and whether it follows the strongest */
     for (;;) {
@@ -860,16 +862,23 @@ int main(void)
             /* beeps closer together as the signal gets stronger */
             if (best_rssi() >= 5 && millis() - last_beep > 1100 - 10 * (uint32_t)best_rssi()) { last_beep = millis(); beep(); }
         } else {
-            if (k == PRESS) { page = MENU; at = 0; choice = 0; }
+            if (locked) {                   /* nothing here opens or changes, so a knocked button can't hide the picture */
+                if (k != NONE) { note = "HOLD 3 SECS"; note_time = millis(); }
+                if (note && held == PRESS) note_time = millis();
+                if (k == HOLD) unlocking = 1;       /* only a hold that began on this page counts */
+                if (k == LONG && unlocking) { locked = 0; note = "UNLOCKED"; }
+                if (held != PRESS) unlocking = 0;
+            }
+            else if (k == PRESS) { page = MENU; at = 0; choice = 0; }
             else if (k == HOLD) start = 1;
-            else if (k != NONE && !locked) {
+            else if (k != NONE && k != LONG) {
                 if (k == RIGHT) band = band == 5 ? 0 : band + 1;
                 if (k == LEFT)  band = band == 0 ? 5 : band - 1;
                 if (k == UP)    ch = ch == 7 ? 0 : ch + 1;
                 if (k == DOWN)  ch = ch == 0 ? 7 : ch - 1;
                 tune(mhz[band][ch]);
                 choice = 1; choosing = millis();
-            } else if (k != NONE) { note = "LOCKED"; note_time = millis(); }
+            }
         }
         if (start && locked) { note = "LOCKED"; note_time = millis(); }
         else if (start) { page = SCAN; choice = 0; pick = band * 8 + ch; follow = 1; scan_begin(); }
