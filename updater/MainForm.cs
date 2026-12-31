@@ -30,7 +30,7 @@ namespace VrxUpdater
 
         public MainForm(string file)
         {
-            Text = "Custom VRX updater";
+            Text = "OpenBee VRX updater";
             Font = SystemFonts.MessageBoxFont;
             AutoScaleDimensions = new SizeF(96, 96);
             AutoScaleMode = AutoScaleMode.Dpi;
