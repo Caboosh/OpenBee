@@ -1,0 +1,68 @@
+
+  # OpenBee - Speedybee VRx Custom Firmware
+An Open Source rebuild of the Speedybee VRx Firmware, allowing for custom changes, new features, and bugfixes that may never of been in the original firmware.
+
+# Installation
+## Via the Updater
+
+Download the latest version from the Releases Page, currently it only works on Windows, i don't have access to a Mac or any macOS developer tools, and Linux i will have to test at a later date.
+
+It may work under WINE, but i cannot guarantee this, and it may cause unexpected issues with flashing, so go about this route with caution!
+
+Open the Updater, choose the latest version (with each new release of the firmware, the updater will come bundled with all the firmware up to the latest release), put the SpeedyBee VRx into update mode by holding down the joystick while plugging in a MicroUSB cable, then hit flash.
+
+## Building from source (for contributing)
+
+### Firmware
+
+You need the Arm GNU toolchain (`arm-none-eabi-gcc`). There are no other libraries or SDKs to install.
+
+- **Ubuntu/Debian:** `sudo apt install gcc-arm-none-eabi`
+- **Windows:** use WSL with the command above, or install the [Arm GNU Toolchain](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads), add it to your PATH and use Git Bash.
+
+```sh
+cd custom-vrx
+sh build.sh
+```
+
+This creates `custom-vrx.hex`, the file you flash. All the firmware code is in `main.c`, and `link.ld` sets where it goes in the chip's memory.
+
+### Testing without a receiver
+
+The emulator needs Python 3 on Linux or WSL. From `custom-vrx`, after building:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+pip install unicorn pillow
+python3 emulator/menu05.py custom-vrx.bin menu
+```
+
+Swap `menu` for `chan`, `scan` or `lock` to run the other checks. Each prints PASS or FAIL lines and takes up to a minute or so. The emulator only imitates the hardware, so test on a real receiver too.
+
+### Flashing
+
+1. Copy `custom-vrx.hex` next to `VRX-Updater.exe`.
+2. Hold the receiver's button while plugging it into USB.
+3. Open VRX-Updater, pick the file and press **Flash**.
+
+To go back, flash the stock firmware the same way.
+
+**Don't change the memory addresses in `link.ld`.** The first 20 KB of flash (below `0x08005000`) holds SpeedyBee's bootloader, which provides update mode. There is no backup of it. Saved settings start at `0x08018000`.
+
+Flash at your own risk. Recovery from firmware that won't start, or from an interrupted flash, hasn't been tested on real hardware.
+
+### Updater
+
+You need the [.NET SDK](https://dotnet.microsoft.com/download) (tested with version 8). It builds on Windows or Linux, but the app only runs on Windows.
+
+```sh
+cd updater
+dotnet build -c Release -o out
+```
+
+The result is `out/VRX-Updater.exe`.
+  
+# Licence
+
+The Project is Licenced under the [GNU General Public Licence V3](https://www.gnu.org/licenses/gpl-3.0.en.html)
