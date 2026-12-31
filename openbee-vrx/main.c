@@ -688,7 +688,7 @@ static void title(const char *t)            /* text cut out of a white bar, cent
 
 static void draw_main(int band, int ch, const char *note)
 {
-    title(locked ? "LOCKED" : "CUSTOM VRX 0.7");
+    title(locked ? "LOCKED" : "OPENBEE 0.7");
     char name[3] = { bands[band], (char)('1' + ch), 0 };
     text(2, 14, name, 4);
     number(60, 15, mhz[band][ch], 4, 2);

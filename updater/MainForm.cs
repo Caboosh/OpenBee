@@ -94,10 +94,11 @@ namespace VrxUpdater
 
         public static IEnumerable<string> Order(IEnumerable<string> paths)
         {
-            return paths.Select(p => new { p, m = Regex.Match(Path.GetFileName(p), @"^custom-vrx-(\d+)\.(\d+)", RegexOptions.IgnoreCase) })
+            return paths.Select(p => new { p, m = Regex.Match(Path.GetFileName(p), @"^(openbee|custom)-vrx-(\d+)\.(\d+)", RegexOptions.IgnoreCase) })
                 .OrderByDescending(x => x.m.Success)
-                .ThenByDescending(x => x.m.Success ? int.Parse(x.m.Groups[1].Value) : 0)
                 .ThenByDescending(x => x.m.Success ? int.Parse(x.m.Groups[2].Value) : 0)
+                .ThenByDescending(x => x.m.Success ? int.Parse(x.m.Groups[3].Value) : 0)
+                .ThenByDescending(x => x.m.Groups[1].Value, StringComparer.OrdinalIgnoreCase)  // same version: openbee before custom, its old name
                 .ThenBy(x => x.p, StringComparer.OrdinalIgnoreCase).Select(x => x.p);
         }
 
