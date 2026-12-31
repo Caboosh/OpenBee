@@ -1,6 +1,6 @@
-/* Our own firmware for the SpeedyBee 5.8GHz VRX: tuning, signal strength, band scanner, screen and buttons.
+/* Our own firmware for the SpeedyBee 5.8GHz VRX: tuning, signal strength, band scanner, menu, goggle text.
  * Main chip: Artery AT32F415. No interrupts, no USB, internal 8 MHz clock.
- * The overlay chip is only told to pass video through. Our settings live in the unused
+ * Our settings live in the unused
  * 4 KB between stock's program and stock's settings, so neither stock nor the bootloader is touched. */
 #include <stdint.h>
 #define REG(a) (*(volatile uint32_t *)(a))
@@ -26,6 +26,7 @@
 #define PB 0x40010C00
 #define CFGL(p) REG((p) + 0x00)
 #define CFGH(p) REG((p) + 0x04)
+#define IDR(p)  REG((p) + 0x08)
 #define SET(p)  REG((p) + 0x10)
 #define CLR(p)  REG((p) + 0x14)
 
@@ -163,7 +164,17 @@ static int decode(uint32_t v)               /* voltage windows from the stock fi
 }
 
 /* Called often while drawing and sending the screen, so quick taps count. Samples every 5 ms. */
-static int held, pressed;                   /* pressed keeps a new press until main() takes it */
+static int held;
+static int queue[4], queued;                /* new presses wait here until main() takes them, so fast taps aren't lost */
+static void push(int k) { if (queued < 4) queue[queued++] = k; }
+static int take(void)
+{
+    if (!queued) return NONE;
+    int k = queue[0];
+    queued--;
+    for (int i = 0; i < queued; i++) queue[i] = queue[i + 1];
+    return k;
+}
 static void scan_step(void);
 static void poll(void)
 {
@@ -176,13 +187,13 @@ static void poll(void)
     same = k == seen ? same + 1 : 0;
     seen = k;
     if (same >= 2 && k != held) {
-        if (held == PRESS && !long_done) pressed = PRESS;       /* a short press counts when it is let go */
+        if (held == PRESS && !long_done) push(PRESS);       /* a short press counts when it is let go */
         held = k;
         since = millis();
         long_done = 0;
-        if (k != NONE && k != PRESS) pressed = k;
+        if (k != NONE && k != PRESS) push(k);
     }
-    if (held == PRESS && !long_done && millis() - since >= 700) { long_done = 1; pressed = HOLD; }
+    if (held == PRESS && !long_done && millis() - since >= 700) { long_done = 1; push(HOLD); }
     scan_step();
 }
 
@@ -248,15 +259,19 @@ static const uint16_t mhz[6][8] = {
     { 5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621 },     /* L */
 };
 static const char bands[] = "ABEFRL";
-static int audio = 1;
+static int audio = 1, locked, goggles;     /* goggles: text over the picture when there is one, always on a blank page, or off */
+enum { AUTO, BLANK, OFF };
 static uint32_t mute_start;
 static int muting;
+static uint32_t tuned_time;
+static int standard, probe, probe_tries;    /* what the overlay chip said the picture is: 0 not known, 1 NTSC, 2 PAL */
 #define TWAIT for (volatile int d = 0; d < 2; d++) {}
 
 static void tune(uint32_t f)
 {
     SET(PB) = 1 << 2;                       /* mute while the tuner settles */
-    muting = 1; mute_start = millis();
+    muting = 1; mute_start = tuned_time = millis();
+    standard = 0; probe_tries = 0;
     uint32_t n = (f - 479) / 2;             /* the tuner counts 2 MHz steps above 479 MHz */
     uint32_t bits = 1 | 1 << 4 | ((n / 32) << 7 | n % 32) << 5;     /* register 1, write, value */
     CLR(PB) = 1 << 3;
@@ -361,6 +376,130 @@ static void osd_write(uint8_t reg, uint8_t val)
         TWAIT SET(PA) = 1 << 5; TWAIT CLR(PA) = 1 << 5;
     }
     TWAIT SET(PA) = 1 << 10;
+}
+
+static uint8_t osd_read(uint8_t reg)        /* reg has its top bit set; PA7 carries the answer */
+{
+    uint8_t v = 0;
+    CLR(PA) = 1 << 5; CLR(PA) = 1 << 10; TWAIT
+    for (int i = 7; i >= 0; i--) {
+        if (reg >> i & 1) SET(PA) = 1 << 6; else CLR(PA) = 1 << 6;
+        TWAIT SET(PA) = 1 << 5; TWAIT CLR(PA) = 1 << 5;
+    }
+    CLR(PA) = 1 << 6;
+    for (int i = 0; i < 8; i++) {
+        TWAIT SET(PA) = 1 << 5; TWAIT
+        v = (uint8_t)(v << 1 | (IDR(PA) >> 7 & 1));
+        CLR(PA) = 1 << 5;
+    }
+    TWAIT SET(PA) = 1 << 10;
+    return v;
+}
+
+/* Text in the goggles: 30 columns, and 13 rows that fit both picture standards. Pages are built in osd_want, and only
+ * cells that changed are sent. The codes are the ones stock sends, for the font already stored in the overlay chip. */
+#define ROWS 13
+#define COLS 30
+static uint8_t osd_want[ROWS * COLS], osd_have[ROWS * COLS];
+static int osd_known[ROWS * COLS / 32 + 1]; /* one bit per cell: what the chip holds is known */
+static int osd_mode;                        /* what the goggles show */
+enum { HIDDEN, PLAIN, LIVE };               /* video only, text on a blank page, text over the video */
+static int osd_stay_plain;
+
+static int best_rssi(void) { return !rssi_ok ? 0 : rssi[0] > rssi[1] ? rssi[0] : rssi[1]; }
+
+static void osd_text(int row, int col, const char *t)
+{
+    for (; *t && col < COLS; t++, col++) {
+        char c = *t;
+        osd_want[row * COLS + col] = c >= '1' && c <= '9' ? c - '0' : c == '0' ? 0x0A : c >= 'A' && c <= 'Z' ? c - 'A' + 0x0B
+            : c == '.' ? 0x41 : c == '-' ? 0x49 : c == '<' ? 0x4A : 0;
+    }
+}
+static void osd_number(int row, int col, uint32_t v, int digits)
+{
+    char b[11];
+    b[digits] = 0;
+    for (int i = digits - 1; i >= 0; i--, v /= 10) b[i] = '0' + v % 10;
+    osd_text(row, col, b);
+}
+static void osd_bars(int row)               /* both antennas, same bar pieces as stock */
+{
+    for (int n = 0; n < 2; n++, row++) {
+        osd_text(row, 5, n ? "LOWER" : "UPPER");
+        if (!rssi_ok) { osd_text(row, 11, "NO REPLY"); continue; }
+        uint8_t *c = &osd_want[row * COLS + 11];
+        *c++ = 0xED;
+        for (int i = 0; i < 10; i++) *c++ = i * 10 + 5 <= rssi[n] ? 0xEE : 0xF2;
+        *c = 0xF3;
+        osd_number(row, 24, (uint32_t)rssi[n], 3);
+    }
+}
+
+static void osd_send(void)                  /* send the cells that differ */
+{
+    int high = -1;
+    for (int i = 0; i < ROWS * COLS; i++) {
+        if (!(i & 7)) { poll(); uart_poll(); }
+        if (osd_known[i / 32] >> (i & 31) & 1 && osd_have[i] == osd_want[i]) continue;
+        if (high != i >> 8) { high = i >> 8; osd_write(5, (uint8_t)high); }     /* the chip keeps this between cells */
+        osd_write(6, (uint8_t)i); osd_write(7, osd_want[i]);
+        osd_have[i] = osd_want[i];
+        osd_known[i / 32] |= 1 << (i & 31);
+        uart_poll();
+    }
+}
+
+static void osd_reset(void)
+{
+    osd_write(0, 2);
+    uint32_t t = millis();
+    while (millis() - t < 10) { poll(); uart_poll(); }
+}
+
+/* Register 0 values are stock's: 0x20 video only, 0x38 blank page made by the chip, 0x28 over NTSC, 0x68 over PAL. */
+static void osd_set(int mode)
+{
+    if (mode == osd_mode) return;
+    osd_mode = mode;
+    probe = 0;
+    osd_reset();
+    if (mode == HIDDEN) { osd_write(0, 0x20); return; }
+    osd_write(2, 0x21);
+    if (mode == LIVE && standard == 2) osd_write(3, 8);
+    osd_write(4, 0x40);
+    for (unsigned i = 0; i < sizeof osd_known / sizeof *osd_known; i++) osd_known[i] = 0;
+    osd_send();                             /* fill in the page before turning it on */
+    osd_write(0, mode == PLAIN ? 0x38 : standard == 2 ? 0x68 : 0x28);
+}
+
+static void osd_update(int visible)
+{
+    static uint32_t probe_time, good_time;
+    uint32_t t = millis();
+    if (best_rssi() >= 5) good_time = t;
+    if (!visible) osd_stay_plain = 0;
+    int mode = !visible || goggles == OFF ? HIDDEN : PLAIN;
+    if (mode == PLAIN && goggles == AUTO && standard && !osd_stay_plain && (osd_mode == LIVE ? t - good_time < 1000 : best_rssi() >= 20))
+        mode = LIVE;
+    if (mode == PLAIN) osd_stay_plain = 1;  /* don't jump back and forth while a page is open */
+    osd_set(mode);
+    if (mode != HIDDEN) { osd_send(); return; }
+
+    /* Once a new channel has a good signal, ask the chip if the picture is PAL or NTSC. As in stock: reset, wait, read. */
+    if (scanning || goggles == OFF || standard) {
+        if (probe) { probe = 0; osd_write(0, 0x20); }
+    } else if (!probe) {
+        if (probe_tries < 3 && best_rssi() >= 20 && t - tuned_time > 700 + 3000 * (uint32_t)probe_tries) {
+            probe = 1; probe_tries++; probe_time = t;
+            osd_write(0, 2);
+        }
+    } else if (t - probe_time >= 1000) {
+        int v = osd_read(0xA0) & 3;
+        standard = v == 1 ? 2 : v == 2 ? 1 : 0;
+        probe = 0;
+        osd_write(0, 0x20);
+    }
 }
 
 /* ---------- OLED: 128x64, bit-banged I2C on PA8 (clock) and PB4 (data) ---------- */
@@ -531,8 +670,10 @@ static void beep(void)                      /* a short chirp; always ends with t
 }
 
 /* ---------- screens ---------- */
-static void title(int x, const char *t)     /* text cut out of a white bar */
+static void title(const char *t)            /* text cut out of a white bar, centred */
 {
+    int x = 64;
+    for (int i = 0; t[i]; i++) x -= 3;
     box(0, 0, 128, 11, 1);
     for (int i = 0; t[i]; i++) {
         int g = 0;
@@ -546,7 +687,7 @@ static void title(int x, const char *t)     /* text cut out of a white bar */
 
 static void draw_main(int band, int ch, const char *note)
 {
-    title(22, "CUSTOM VRX 0.4");
+    title("CUSTOM VRX 0.5");
     char name[3] = { bands[band], (char)('1' + ch), 0 };
     text(2, 14, name, 4);
     number(60, 15, mhz[band][ch], 4, 2);
@@ -564,7 +705,7 @@ static void draw_main(int band, int ch, const char *note)
 
 static void draw_scan(int *pick, int follow)
 {
-    title(37, "BAND SCAN");
+    title("BAND SCAN");
     int best = strongest();
     if (follow && sweeps && best >= 0) *pick = best;
     if (follow && !sweeps) text(4, 13, "SCANNING", 1);
@@ -587,6 +728,74 @@ static void draw_scan(int *pick, int follow)
     number(100, 57, SCAN_START + 10 * (POINTS - 1), 4, 1);
 }
 
+static const char *const items[] = { "BAND SCAN", "FINDER", "CHANNEL LOCK", "AUDIO", "GOGGLE TEXT", "EXIT" };
+enum { M_SCAN, M_FINDER, M_LOCK, M_AUDIO, M_GOGGLES, M_EXIT, M_COUNT };
+static const char *item_value(int i)
+{
+    static const char *const g[] = { "AUTO", "BLANK", "OFF" };
+    return i == M_LOCK ? locked ? "ON" : "OFF" : i == M_AUDIO ? audio ? "ON" : "OFF" : i == M_GOGGLES ? g[goggles] : "";
+}
+
+static void draw_menu(int at, const char *note)
+{
+    title(note ? note : "MENU");
+    for (int i = 0; i < M_COUNT; i++) {
+        text(4, 14 + i * 8, items[i], 1);
+        text(94, 14 + i * 8, item_value(i), 1);
+    }
+    for (int y = 13 + at * 8; y < 22 + at * 8; y++) for (int x = 0; x < 128; x++) fb[y / 8 * 128 + x] ^= 1 << (y & 7);
+}
+
+static void draw_finder(void)
+{
+    title("FINDER");
+    for (int n = 0; n < 2; n++) {
+        int y = 16 + n * 24;
+        text(0, y + 4, n ? "L" : "U", 2);
+        if (!rssi_ok) { text(20, y + 7, "NO REPLY", 1); continue; }
+        frame(14, y, 74, 20);
+        box(16, y + 2, rssi[n] * 70 / 100, 16, 1);
+        number(91, y + 3, (uint32_t)rssi[n], 3, 2);
+    }
+}
+
+/* The same pages for the goggles */
+static void osd_name(int row, int col, int c)
+{
+    char name[3] = { bands[c / 8], (char)('1' + c % 8), 0 };
+    osd_text(row, col, name);
+    osd_number(row, col + 4, mhz[c / 8][c % 8], 4);
+}
+static void osd_channel(int c, const char *note)
+{
+    osd_name(3, 11, c);
+    for (int i = 0; i < 6; i++) { char b[3] = { bands[i], i == c / 8 ? '<' : ' ', 0 }; osd_text(5, 6 + i * 3, b); }
+    for (int i = 0; i < 8; i++) { char b[3] = { (char)('1' + i), i == c % 8 ? '<' : ' ', 0 }; osd_text(6, 3 + i * 3, b); }
+    osd_bars(8);
+    if (note) osd_text(11, 11, note);
+}
+static void osd_menu(int at, const char *note)
+{
+    osd_text(2, 13, "MENU");
+    for (int i = 0; i < M_COUNT; i++) {
+        osd_text(4 + i, 5, items[i]);
+        osd_text(4 + i, 19, item_value(i));
+        if (i == at) osd_text(4 + i, 25, "<");
+    }
+    if (note) osd_text(11, 11, note);
+}
+static void osd_scan(int pick, int follow)
+{
+    osd_text(3, 11, "BAND SCAN");
+    if (follow && !sweeps) osd_text(5, 11, "SCANNING");
+    else if (follow && strongest() < 0) osd_text(5, 11, "NO SIGNAL");
+    else {
+        osd_name(5, 11, pick);
+        if (follow) osd_text(6, 11, "STRONGEST");
+        osd_text(8, 8, "PRESS TO TUNE");
+    }
+}
+
 /* ---------- the program ---------- */
 int main(void)
 {
@@ -607,35 +816,66 @@ int main(void)
     int band = 0, ch = 0;
     const volatile uint8_t *saved = (const volatile uint8_t *)0x08019000;   /* start on stock's last channel */
     if (saved[0] == 0xA5 && saved[1] < 8 && saved[2] < 6) { ch = saved[1]; band = saved[2]; }
-    int was = load();                       /* our own saved settings win: 0x50 marks ours, then audio, then the channel */
-    if (was >= 0 && was >> 8 == 0x50 && (was & 0x3F) < 48) { band = (was & 0x3F) / 8; ch = was & 7; audio = was >> 6 & 1; }
+    int was = load();                       /* our own saved settings win: 0x50 marks ours, then the settings and channel */
+    if (was >= 0 && was >> 10 == 0x5000 >> 10 && (was >> 8 & 3) <= OFF && (was & 0x3F) < 48) {
+        band = (was & 0x3F) / 8; ch = was & 7; audio = was >> 6 & 1;
+        locked = was >> 7 & 1; goggles = was >> 8 & 3;      /* both 0 in saves made by 0.4 */
+    }
     tune(mhz[band][ch]);
-    int saved_as = 0x5000 | audio << 6 | (band * 8 + ch);
-    uint32_t changed = 0, note_time = 0;
+#define SETTINGS (0x5000 | goggles << 8 | locked << 7 | audio << 6 | (band * 8 + ch))
+    int saved_as = SETTINGS;
+    uint32_t changed = 0, note_time = 0, choosing = 0, last_beep = 0;
     const char *note = 0;
 
+    enum { HOME, MENU, SCAN, FINDER } page = HOME;
+    int choice = 0;                         /* on the home page: show the channel page in the goggles for now */
+    int at = 0;                             /* menu line */
     int pick = 0, follow = 1;               /* scanner: chosen channel, and whether it follows the strongest */
     for (;;) {
         WDT_CMD = 0xAAAA;                   /* harmless if the watchdog is off */
-        int k = pressed;
-        pressed = NONE;
-        if (scanning) {
+        int k = take(), start = 0;
+        if (k != NONE) { beep(); changed = millis(); }
+        if (page == SCAN) {
             if (k == RIGHT || k == LEFT) { pick = neighbour(pick, k == RIGHT ? 1 : -1); follow = 0; }
             if (k == UP) follow = 1;
             if (k == PRESS && (!follow || (sweeps && strongest() >= 0))) { band = pick / 8; ch = pick % 8; }
-            if (k == PRESS || k == HOLD) { scanning = 0; rssi_ok = 0; tune(mhz[band][ch]); }
+            if (k == PRESS || k == HOLD) {
+                scanning = 0; rssi_ok = 0; page = HOME; tune(mhz[band][ch]);
+                choice = 1; choosing = millis();
+            }
+        } else if (page == MENU) {
+            if (k == UP) at = at ? at - 1 : M_COUNT - 1;
+            if (k == DOWN) at = at == M_COUNT - 1 ? 0 : at + 1;
+            if (k == PRESS || k == RIGHT || k == LEFT) {
+                if (at == M_LOCK) locked = !locked;
+                if (at == M_AUDIO) audio = !audio;
+                if (at == M_GOGGLES) { goggles = (goggles + (k == LEFT ? 2 : 1)) % 3; osd_stay_plain = 0; }
+            }
+            if (k == PRESS && at == M_SCAN) start = 1;
+            if (k == PRESS && at == M_FINDER) page = FINDER;
+            if ((k == PRESS && at == M_EXIT) || k == HOLD || millis() - changed > 20000) page = HOME;
+        } else if (page == FINDER) {
+            if (k == PRESS || k == HOLD) page = MENU;
+            /* beeps closer together as the signal gets stronger */
+            if (best_rssi() >= 5 && millis() - last_beep > 1100 - 10 * (uint32_t)best_rssi()) { last_beep = millis(); beep(); }
         } else {
-            if (k == PRESS) audio = !audio;
-            if (k == RIGHT) band = band == 5 ? 0 : band + 1;
-            if (k == LEFT)  band = band == 0 ? 5 : band - 1;
-            if (k == UP)    ch = ch == 7 ? 0 : ch + 1;
-            if (k == DOWN)  ch = ch == 0 ? 7 : ch - 1;
-            if (k == HOLD)  { pick = band * 8 + ch; follow = 1; scan_begin(); }
-            else if (k != NONE && k != PRESS) tune(mhz[band][ch]);
+            if (k == PRESS) { page = MENU; at = 0; choice = 0; }
+            else if (k == HOLD) start = 1;
+            else if (k != NONE && !locked) {
+                if (k == RIGHT) band = band == 5 ? 0 : band + 1;
+                if (k == LEFT)  band = band == 0 ? 5 : band - 1;
+                if (k == UP)    ch = ch == 7 ? 0 : ch + 1;
+                if (k == DOWN)  ch = ch == 0 ? 7 : ch - 1;
+                tune(mhz[band][ch]);
+                choice = 1; choosing = millis();
+            } else if (k != NONE) { note = "LOCKED"; note_time = millis(); }
         }
-        if (k != NONE) { beep(); changed = millis(); }
+        if (start && locked) { note = "LOCKED"; note_time = millis(); }
+        else if (start) { page = SCAN; choice = 0; pick = band * 8 + ch; follow = 1; scan_begin(); }
+        if (choice && millis() - choosing > 3500) choice = 0;
+
         audio_update();
-        int want = 0x5000 | audio << 6 | (band * 8 + ch);
+        int want = SETTINGS;
         if (!scanning && want != saved_as && millis() - changed >= 2000) {      /* wait until the choice has settled */
             note = save((uint16_t)want) ? "SAVED" : "NOT SAVED";
             saved_as = want;                /* one try per change */
@@ -643,8 +883,14 @@ int main(void)
         }
         if (note && millis() - note_time > 1500) note = 0;
         if (!scanning) rssi_update();
+
         for (int i = 0; i < 1024; i++) { if (!(i & 63)) uart_poll(); fb[i] = 0; }
-        if (scanning) draw_scan(&pick, follow); else draw_main(band, ch, note);
+        for (int i = 0; i < ROWS * COLS; i++) { if (!(i & 63)) uart_poll(); osd_want[i] = 0; }
+        if (page == SCAN) { draw_scan(&pick, follow); osd_scan(pick, follow); }
+        else if (page == MENU) { draw_menu(at, note); osd_menu(at, note); }
+        else if (page == FINDER) { draw_finder(); osd_text(3, 12, "FINDER"); osd_bars(5); }
+        else { draw_main(band, ch, note); osd_channel(band * 8 + ch, note); }
+        osd_update(page != HOME || choice);
         oled_show();
     }
 }
