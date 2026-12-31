@@ -1,6 +1,6 @@
-/* Our own firmware for the SpeedyBee 5.8GHz VRX: screen and buttons.
+/* Our own firmware for the SpeedyBee 5.8GHz VRX: tuning, signal strength, screen and buttons.
  * Main chip: Artery AT32F415. No interrupts, no USB, no flash writes, internal 8 MHz clock.
- * It does not tune the receiver or touch the video overlay yet. */
+ * The overlay chip is only told to pass video through. Settings are read from stock's page, never saved. */
 #include <stdint.h>
 #define REG(a) (*(volatile uint32_t *)(a))
 
@@ -34,6 +34,11 @@
 #define ADC_OSQ1  REG(0x4001242C)
 #define ADC_OSQ3  REG(0x40012434)
 #define ADC_ODT   REG(0x4001244C)
+
+#define UART_STS  REG(0x40004400)          /* serial link to the second controller */
+#define UART_DT   REG(0x40004404)
+#define UART_BAUD REG(0x40004408)
+#define UART_CTRL1 REG(0x4000440C)
 
 /* ---------- startup ---------- */
 extern uint32_t _stack, _data, _edata, _ldata, _bss, _ebss;
@@ -95,7 +100,8 @@ static uint32_t millis(void)
     last_tick = t;
     return now_ms;
 }
-static void delay_ms(uint32_t n) { uint32_t s = millis(); while (millis() - s <= n) {} }
+static void uart_poll(void);
+static void delay_ms(uint32_t n) { uint32_t s = millis(); while (millis() - s <= n) uart_poll(); }
 
 /* ---------- pins ---------- */
 static void pins_init(void)
@@ -107,12 +113,14 @@ static void pins_init(void)
     /* Set levels before switching to outputs. Tuner and overlay lines rest high, as stock leaves them. */
     SET(PA) = 1 << 5 | 1 << 6 | 1 << 8 | 1 << 10 | 1u << 15;
     SET(PB) = 1 << 3 | 1 << 4 | 1 << 5;
+    SET(PA) = 1 << 3;                               /* serial input pulled up */
+    SET(PB) = 1 << 2;                               /* audio muted until tuned */
     CLR(PB) = 1 << 0;                               /* beeper off */
 
-    /* 4 bits per pin: 0 analogue, 1 output, 4 input */
-    CFGL(PA) = (CFGL(PA) & ~0x0FF0000Fu) | 0x01100000;          /* PA0 button, PA5, PA6 */
+    /* 4 bits per pin: 0 analogue, 1 output, 8 input with pull, 9 serial output */
+    CFGL(PA) = (CFGL(PA) & ~0xFFF0FF0Fu) | 0x81108900;          /* PA0 button, PA2/PA3 serial, PA5-7 overlay */
     CFGH(PA) = (CFGH(PA) & ~0xF0000F0Fu) | 0x10000101;          /* PA8, PA10, PA15 */
-    CFGL(PB) = (CFGL(PB) & ~0x00FFF00Fu) | 0x00111001;          /* PB0, PB3, PB4, PB5 */
+    CFGL(PB) = (CFGL(PB) & ~0x00FFFF0Fu) | 0x00111101;          /* PB0, PB2 mute, PB3, PB4, PB5 */
 }
 
 /* ---------- 5-way button: one analogue pin, one voltage per direction ---------- */
@@ -137,7 +145,6 @@ static uint32_t adc_read(void)
 }
 
 enum { NONE, PRESS, RIGHT, LEFT, UP, DOWN };
-static const char *const names[] = { "", "PRESS", "RIGHT", "LEFT", "UP", "DOWN" };
 
 static int decode(uint32_t v)               /* voltage windows from the stock firmware */
 {
@@ -150,7 +157,6 @@ static int decode(uint32_t v)               /* voltage windows from the stock fi
 }
 
 /* Called often while drawing and sending the screen, so quick taps count. Samples every 5 ms. */
-static uint32_t adc_now;
 static int held, pressed;                   /* pressed keeps a new press until main() takes it */
 static void poll(void)
 {
@@ -158,11 +164,109 @@ static void poll(void)
     static uint32_t next;
     if ((int32_t)(millis() - next) < 0) return;
     next = millis() + 5;
-    adc_now = adc_read();
-    int k = decode(adc_now);
+    int k = decode(adc_read());
     same = k == seen ? same + 1 : 0;
     seen = k;
     if (same >= 2 && k != held) { held = k; if (k != NONE) pressed = k; }
+}
+
+/* ---------- second controller: ask it for the signal strength of both antennas ----------
+ * It answers "+RSI" and two numbers. The port holds one byte, so uart_poll() is called at least every millisecond. */
+static const char ask[] = "AT+RSI=?\n";
+static char line[24];
+static int line_len, ask_pos = sizeof ask - 1;
+static int rssi[2];
+static uint32_t rssi_time, ask_time;
+static int rssi_ok;
+
+static void uart_init(void)
+{
+    CRM_APB1EN |= 1u << 17;
+    UART_BAUD = 833;                        /* 9600 at 8 MHz */
+    UART_CTRL1 = 1 << 13 | 1 << 3 | 1 << 2;
+}
+
+static void parse_line(void)
+{
+    int i = 0, v[2] = { 0, 0 };
+    while (line[i] && !(line[i] == '+' && line[i + 1] == 'R' && line[i + 2] == 'S' && line[i + 3] == 'I')) i++;
+    if (!line[i]) return;
+    for (i += 4; line[i] && (line[i] < '0' || line[i] > '9');) i++;
+    for (int n = 0; n < 2; n++) {
+        if (line[i] < '0' || line[i] > '9') return;
+        while (line[i] >= '0' && line[i] <= '9' && v[n] < 1000) v[n] = v[n] * 10 + line[i++] - '0';
+        if (n == 0 && line[i++] != ',') return;
+    }
+    for (int n = 0; n < 2; n++) rssi[n] = v[n] > 110 ? 0 : v[n] > 100 ? 100 : v[n];   /* above 110 is noise, as in stock */
+    rssi_time = millis();
+    rssi_ok = 1;
+}
+
+static void uart_poll(void)
+{
+    uint32_t st = UART_STS;
+    if (st & 1 << 5) {
+        char c = (char)UART_DT;
+        if (c == '\n') { line[line_len] = 0; line_len = 0; parse_line(); }
+        else if (line_len < (int)sizeof line - 1) line[line_len++] = c;
+        else line_len = 0;
+    }
+    if (st & 1 << 7 && ask[ask_pos]) UART_DT = (uint8_t)ask[ask_pos++];
+}
+
+static void rssi_update(void)
+{
+    if (millis() - ask_time >= 200) { ask_time = millis(); ask_pos = 0; }
+    if (rssi_ok && millis() - rssi_time > 1000) rssi_ok = 0;
+}
+
+/* ---------- 5.8 GHz tuner: PB3 select, PB5 clock, PA15 data, lowest bit first ---------- */
+static const uint16_t mhz[6][8] = {
+    { 5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725 },     /* A */
+    { 5733, 5752, 5771, 5790, 5809, 5828, 5847, 5866 },     /* B */
+    { 5705, 5685, 5665, 5645, 5885, 5905, 5925, 5945 },     /* E */
+    { 5740, 5760, 5780, 5800, 5820, 5840, 5860, 5880 },     /* F */
+    { 5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917 },     /* R */
+    { 5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621 },     /* L */
+};
+static const char bands[] = "ABEFRL";
+static int audio = 1;
+static uint32_t mute_start;
+static int muting;
+#define TWAIT for (volatile int d = 0; d < 2; d++) {}
+
+static void tune(uint32_t f)
+{
+    SET(PB) = 1 << 2;                       /* mute while the tuner settles */
+    muting = 1; mute_start = millis();
+    uint32_t n = (f - 479) / 2;             /* the tuner counts 2 MHz steps above 479 MHz */
+    uint32_t bits = 1 | 1 << 4 | ((n / 32) << 7 | n % 32) << 5;     /* register 1, write, value */
+    CLR(PB) = 1 << 3;
+    for (int i = 0; i < 25; i++, bits >>= 1) {
+        CLR(PB) = 1 << 5;
+        if (bits & 1) SET(PA) = 1u << 15; else CLR(PA) = 1u << 15;
+        TWAIT SET(PB) = 1 << 5; TWAIT
+    }
+    CLR(PB) = 1 << 5; CLR(PA) = 1u << 15; TWAIT
+    SET(PB) = 1 << 3;                       /* the tuner acts on this edge */
+}
+
+static void audio_update(void)
+{
+    if (muting && millis() - mute_start >= 500) muting = 0;
+    if (muting || !audio) SET(PB) = 1 << 2; else CLR(PB) = 1 << 2;
+}
+
+/* ---------- overlay chip: PA10 select, PA5 clock, PA6 data, highest bit first ---------- */
+static void osd_write(uint8_t reg, uint8_t val)
+{
+    uint32_t b = (uint32_t)reg << 8 | val;
+    CLR(PA) = 1 << 5; CLR(PA) = 1 << 10; TWAIT
+    for (int i = 15; i >= 0; i--) {
+        if (b >> i & 1) SET(PA) = 1 << 6; else CLR(PA) = 1 << 6;
+        TWAIT SET(PA) = 1 << 5; TWAIT CLR(PA) = 1 << 5;
+    }
+    TWAIT SET(PA) = 1 << 10;
 }
 
 /* ---------- OLED: 128x64, bit-banged I2C on PA8 (clock) and PB4 (data) ---------- */
@@ -177,6 +281,7 @@ static void i2c_start(void) { SDA_H; SCL_H; SDA_L; SCL_L; }
 static void i2c_stop(void)  { SDA_L; SCL_H; SDA_H; }
 static void i2c_byte(uint8_t b)
 {
+    uart_poll();
     for (int i = 0; i < 8; i++, b <<= 1) {
         if (b & 0x80) { SDA_H; } else { SDA_L; }
         SCL_H; SCL_L;
@@ -215,7 +320,7 @@ static void px(int x, int y, int on)
 }
 static void box(int x, int y, int w, int h, int on)
 {
-    for (int j = 0; j < h; j++) { poll(); for (int i = 0; i < w; i++) px(x + i, y + j, on); }
+    for (int j = 0; j < h; j++) { poll(); uart_poll(); for (int i = 0; i < w; i++) px(x + i, y + j, on); }
 }
 static void frame(int x, int y, int w, int h) { box(x, y, w, h, 1); box(x + 1, y + 1, w - 2, h - 2, 0); }
 
@@ -243,17 +348,18 @@ static void text(int x, int y, const char *s, int scale)
             if (font[g][c] >> r & 1) box(x + c * scale, y + r * scale, scale, scale, 1);
     }
 }
-static void number(int x, int y, uint32_t v, int digits)
+static void number(int x, int y, uint32_t v, int digits, int scale)
 {
     char b[11];
     b[digits] = 0;
     for (int i = digits - 1; i >= 0; i--, v /= 10) b[i] = '0' + v % 10;
-    text(x, y, b, 1);
+    text(x, y, b, scale);
 }
 
 static void beep(void)                      /* a short chirp; always ends with the pin low */
 {
     for (int i = 0; i < 60; i++) {
+        uart_poll();
         SET(PB) = 1; for (volatile int d = 0; d < 100; d++) {}
         CLR(PB) = 1; for (volatile int d = 0; d < 100; d++) {}
     }
@@ -271,39 +377,51 @@ int main(void)
     static const uint8_t on = 0xAF;
     oled_cmds(&on, 1);
 
-    int x = 100, y = 39, last = NONE;
-    uint32_t presses = 0;
+    osd_write(0, 2);                        /* reset the overlay chip, then let video through untouched */
+    delay_ms(50);
+    osd_write(0, 0x20);
+    uart_init();
+
+    int band = 0, ch = 0;
+    const volatile uint8_t *saved = (const volatile uint8_t *)0x08019000;   /* start on stock's last channel */
+    if (saved[0] == 0xA5 && saved[1] < 8 && saved[2] < 6) { ch = saved[1]; band = saved[2]; }
+    tune(mhz[band][ch]);
+
     for (;;) {
         WDT_CMD = 0xAAAA;                   /* harmless if the watchdog is off */
-        if (pressed != NONE) {
-            last = pressed; pressed = NONE; presses++;
-            if (last == PRESS) { x = 100; y = 39; }
-            beep();
-        }
-        if (held == RIGHT) x += 2;
-        if (held == LEFT)  x -= 2;
-        if (held == UP)    y -= 2;
-        if (held == DOWN)  y += 2;
-        if (x < 78) x = 78;
-        if (x > 121) x = 121;
-        if (y < 18) y = 18;
-        if (y > 57) y = 57;
+        int k = pressed;
+        pressed = NONE;
+        if (k == PRESS) audio = !audio;
+        if (k == RIGHT) band = band == 5 ? 0 : band + 1;
+        if (k == LEFT)  band = band == 0 ? 5 : band - 1;
+        if (k == UP)    ch = ch == 7 ? 0 : ch + 1;
+        if (k == DOWN)  ch = ch == 0 ? 7 : ch - 1;
+        if (k != NONE && k != PRESS) tune(mhz[band][ch]);
+        if (k != NONE) beep();
+        audio_update();
+        rssi_update();
 
         for (int i = 0; i < 1024; i++) fb[i] = 0;
         box(0, 0, 128, 11, 1);
-        /* white title bar with the text cut out */
-        static const char title[] = "CUSTOM VRX 0.1";
+        static const char title[] = "CUSTOM VRX 0.2";       /* text cut out of a white bar */
         for (int i = 0; title[i]; i++) {
             int g = 0;
             while (glyphs[g] && glyphs[g] != title[i]) g++;
             for (int c = 0; c < 5; c++) for (int r = 0; r < 7; r++) if (font[g][c] >> r & 1) px(22 + i * 6 + c, 2 + r, 0);
         }
-        text(0, 17, last ? names[last] : "TRY ME", 2);
-        text(0, 36, "ADC", 1);    number(30, 36, adc_now, 4);
-        text(0, 46, "COUNT", 1);  number(36, 46, presses % 1000, 3);
-        text(0, 56, "TIME", 1);   number(30, 56, millis() / 1000, 5); text(62, 56, "S", 1);
-        frame(75, 15, 53, 49);
-        box(x - 2, y - 2, 5, 5, 1);
+        char name[3] = { bands[band], (char)('1' + ch), 0 };
+        text(2, 14, name, 4);
+        number(60, 15, mhz[band][ch], 4, 2);
+        text(110, 22, "MHZ", 1);
+        text(60, 34, audio ? "AUDIO ON" : "AUDIO OFF", 1);
+        for (int n = 0; n < 2; n++) {       /* one signal bar per antenna */
+            int y = 46 + n * 10;
+            text(0, y, n ? "L" : "U", 1);
+            if (!rssi_ok) { text(12, y, "NO REPLY", 1); continue; }
+            frame(9, y - 1, 96, 9);
+            box(10, y, rssi[n] * 94 / 100, 7, 1);
+            number(109, y, (uint32_t)rssi[n], 3, 1);
+        }
         oled_show();
     }
 }
