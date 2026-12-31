@@ -259,8 +259,8 @@ static const uint16_t mhz[6][8] = {
     { 5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621 },     /* L */
 };
 static const char bands[] = "ABEFRL";
-static int audio = 1, locked, goggles;     /* goggles: text over the picture when there is one, always on a blank page, or off */
-enum { AUTO, BLANK, OFF };
+static int audio = 1, locked, goggles;     /* goggles: text on a grey page, over the picture when there is one, or off */
+enum { GREY, VIDEO, OFF };
 static uint32_t mute_start;
 static int muting;
 static uint32_t tuned_time;
@@ -480,7 +480,7 @@ static void osd_update(int visible)
     if (best_rssi() >= 5) good_time = t;
     if (!visible) osd_stay_plain = 0;
     int mode = !visible || goggles == OFF ? HIDDEN : PLAIN;
-    if (mode == PLAIN && goggles == AUTO && standard && !osd_stay_plain && (osd_mode == LIVE ? t - good_time < 1000 : best_rssi() >= 20))
+    if (mode == PLAIN && goggles == VIDEO && standard && !osd_stay_plain && (osd_mode == LIVE ? t - good_time < 1000 : best_rssi() >= 20))
         mode = LIVE;
     if (mode == PLAIN) osd_stay_plain = 1;  /* don't jump back and forth while a page is open */
     osd_set(mode);
@@ -687,7 +687,7 @@ static void title(const char *t)            /* text cut out of a white bar, cent
 
 static void draw_main(int band, int ch, const char *note)
 {
-    title("CUSTOM VRX 0.5");
+    title("CUSTOM VRX 0.6");
     char name[3] = { bands[band], (char)('1' + ch), 0 };
     text(2, 14, name, 4);
     number(60, 15, mhz[band][ch], 4, 2);
@@ -732,7 +732,7 @@ static const char *const items[] = { "BAND SCAN", "FINDER", "CHANNEL LOCK", "AUD
 enum { M_SCAN, M_FINDER, M_LOCK, M_AUDIO, M_GOGGLES, M_EXIT, M_COUNT };
 static const char *item_value(int i)
 {
-    static const char *const g[] = { "AUTO", "BLANK", "OFF" };
+    static const char *const g[] = { "GREY", "VIDEO", "OFF" };
     return i == M_LOCK ? locked ? "ON" : "OFF" : i == M_AUDIO ? audio ? "ON" : "OFF" : i == M_GOGGLES ? g[goggles] : "";
 }
 
@@ -817,12 +817,13 @@ int main(void)
     const volatile uint8_t *saved = (const volatile uint8_t *)0x08019000;   /* start on stock's last channel */
     if (saved[0] == 0xA5 && saved[1] < 8 && saved[2] < 6) { ch = saved[1]; band = saved[2]; }
     int was = load();                       /* our own saved settings win: 0x50 marks ours, then the settings and channel */
-    if (was >= 0 && was >> 10 == 0x5000 >> 10 && (was >> 8 & 3) <= OFF && (was & 0x3F) < 48) {
+    static const uint8_t goggles_from[4] = { GREY, GREY, OFF, VIDEO };      /* 0 and 1 were AUTO and BLANK in 0.5 */
+    if (was >= 0 && was >> 10 == 0x5000 >> 10 && (was & 0x3F) < 48) {
         band = (was & 0x3F) / 8; ch = was & 7; audio = was >> 6 & 1;
-        locked = was >> 7 & 1; goggles = was >> 8 & 3;      /* both 0 in saves made by 0.4 */
+        locked = was >> 7 & 1; goggles = goggles_from[was >> 8 & 3];
     }
     tune(mhz[band][ch]);
-#define SETTINGS (0x5000 | goggles << 8 | locked << 7 | audio << 6 | (band * 8 + ch))
+#define SETTINGS (0x5000 | (goggles == VIDEO ? 3 : goggles) << 8 | locked << 7 | audio << 6 | (band * 8 + ch))
     int saved_as = SETTINGS;
     uint32_t changed = 0, note_time = 0, choosing = 0, last_beep = 0;
     const char *note = 0;
