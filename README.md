@@ -21,32 +21,32 @@ You need the Arm GNU toolchain (`arm-none-eabi-gcc`). There are no other librari
 - **Windows:** use WSL with the command above, or install the [Arm GNU Toolchain](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads), add it to your PATH and use Git Bash.
 
 ```sh
-cd custom-vrx
+cd openbee-vrx
 sh build.sh
 ```
 
-This creates `custom-vrx.hex`, the file you flash. All the firmware code is in `main.c`, and `link.ld` sets where it goes in the chip's memory.
+This creates `openbee-vrx.hex`, the file you flash. All the firmware code is in `main.c`, and `link.ld` sets where it goes in the chip's memory.
 
 ### Testing without a receiver
 
-The emulator needs Python 3 on Linux or WSL. From `custom-vrx`, after building:
+The emulator needs Python 3 on Linux or WSL. From `openbee-vrx`, after building:
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
 pip install unicorn pillow
-python3 emulator/menu05.py custom-vrx.bin menu
+python3 emulator/menu05.py openbee-vrx.bin menu
 ```
 
 Swap `menu` for `chan`, `scan` or `lock` to run the other checks. Each prints PASS or FAIL lines and takes up to a minute or so. The emulator only imitates the hardware, so test on a real receiver too.
 
 ### Flashing
 
-1. Copy `custom-vrx.hex` next to `VRX-Updater.exe`.
-2. Hold the receiver's button while plugging it into USB.
+1. Copy `openbee-vrx.hex` next to `VRX-Updater.exe`.
+2. Hold the receiver's joystick button while plugging it into USB.
 3. Open VRX-Updater, pick the file and press **Flash**.
 
-To go back, flash the stock firmware the same way.
+To go back to stock, download the receiver updater from SpeedyBee's ZenDesk page, hold the receiver's joystick button while plugging it into USB, then press **Download** in their updater. The stock firmware is built in, so you don't need a separate file.
 
 **Don't change the memory addresses in `link.ld`.** The first 20 KB of flash (below `0x08005000`) holds SpeedyBee's bootloader, which provides update mode. There is no backup of it. Saved settings start at `0x08018000`.
 
@@ -63,6 +63,6 @@ dotnet build -c Release -o out
 
 The result is `out/VRX-Updater.exe`.
   
-# Licence
+# License
 
-The Project is Licenced under the [GNU General Public Licence V3](https://www.gnu.org/licenses/gpl-3.0.en.html)
+The Project is Licensed under the [GNU General Public License V3](https://www.gnu.org/licenses/gpl-3.0.en.html)
