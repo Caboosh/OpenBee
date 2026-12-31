@@ -1,4 +1,4 @@
-/* Our own firmware for the SpeedyBee 5.8GHz VRX: tuning, signal strength, screen and buttons.
+/* Our own firmware for the SpeedyBee 5.8GHz VRX: tuning, signal strength, band scanner, screen and buttons.
  * Main chip: Artery AT32F415. No interrupts, no USB, no flash writes, internal 8 MHz clock.
  * The overlay chip is only told to pass video through. Settings are read from stock's page, never saved. */
 #include <stdint.h>
@@ -144,7 +144,7 @@ static uint32_t adc_read(void)
     return ADC_ODT & 0xFFF;
 }
 
-enum { NONE, PRESS, RIGHT, LEFT, UP, DOWN };
+enum { NONE, PRESS, RIGHT, LEFT, UP, DOWN, HOLD };
 
 static int decode(uint32_t v)               /* voltage windows from the stock firmware */
 {
@@ -158,16 +158,26 @@ static int decode(uint32_t v)               /* voltage windows from the stock fi
 
 /* Called often while drawing and sending the screen, so quick taps count. Samples every 5 ms. */
 static int held, pressed;                   /* pressed keeps a new press until main() takes it */
+static void scan_step(void);
 static void poll(void)
 {
-    static int seen, same;
+    static int seen, same, long_done;
+    static uint32_t since;
     static uint32_t next;
     if ((int32_t)(millis() - next) < 0) return;
     next = millis() + 5;
     int k = decode(adc_read());
     same = k == seen ? same + 1 : 0;
     seen = k;
-    if (same >= 2 && k != held) { held = k; if (k != NONE) pressed = k; }
+    if (same >= 2 && k != held) {
+        if (held == PRESS && !long_done) pressed = PRESS;       /* a short press counts when it is let go */
+        held = k;
+        since = millis();
+        long_done = 0;
+        if (k != NONE && k != PRESS) pressed = k;
+    }
+    if (held == PRESS && !long_done && millis() - since >= 700) { long_done = 1; pressed = HOLD; }
+    scan_step();
 }
 
 /* ---------- second controller: ask it for the signal strength of both antennas ----------
@@ -178,6 +188,7 @@ static int line_len, ask_pos = sizeof ask - 1;
 static int rssi[2];
 static uint32_t rssi_time, ask_time;
 static int rssi_ok;
+static uint32_t rssi_count;                 /* goes up with every answer */
 
 static void uart_init(void)
 {
@@ -200,6 +211,7 @@ static void parse_line(void)
     for (int n = 0; n < 2; n++) rssi[n] = v[n] > 110 ? 0 : v[n] > 100 ? 100 : v[n];   /* above 110 is noise, as in stock */
     rssi_time = millis();
     rssi_ok = 1;
+    rssi_count++;
 }
 
 static void uart_poll(void)
@@ -255,6 +267,82 @@ static void audio_update(void)
 {
     if (muting && millis() - mute_start >= 500) muting = 0;
     if (muting || !audio) SET(PB) = 1 << 2; else CLR(PB) = 1 << 2;
+}
+
+/* ---------- band scanner: step the tuner through the band and ask for the signal at each stop ---------- */
+#define POINTS 62
+#define SCAN_START 5340                     /* 10 MHz steps, 5340 to 5950 */
+static uint8_t level[POINTS];
+static int scanning, scan_at, sweeps, scan_waiting;
+static uint32_t scan_time, scan_count;
+
+static void scan_begin(void)
+{
+    for (int i = 0; i < POINTS; i++) level[i] = 0;
+    scan_at = 0; sweeps = 0; scan_waiting = 0;
+    tune(SCAN_START);
+    scan_time = millis();
+    scanning = 1;
+}
+
+static void scan_step(void)                 /* called every 5 ms or so */
+{
+    if (!scanning) return;
+    uint32_t t = millis() - scan_time;
+    if (!scan_waiting) {
+        if (t < 25) return;                 /* let the tuner settle; stock allows 20 ms */
+        line_len = 0;
+        scan_count = rssi_count;
+        ask_pos = 0;
+        scan_waiting = 1;
+        scan_time = millis();
+        return;
+    }
+    if (rssi_count == scan_count) {
+        if (t > 100) scan_waiting = 0;      /* no answer: ask again */
+        return;
+    }
+    level[scan_at] = (uint8_t)(rssi[0] > rssi[1] ? rssi[0] : rssi[1]);
+    if (++scan_at == POINTS) { scan_at = 0; sweeps++; }
+    tune(SCAN_START + 10 * (uint32_t)scan_at);
+    scan_time = millis();
+    scan_waiting = 0;
+}
+
+/* Channel (band * 8 + number) nearest the strongest signal, or -1 if nothing stands out. */
+static int strongest(void)
+{
+    static const uint8_t prefer[6] = { 2, 3, 4, 1, 0, 5 };      /* near ties go to R, then F, then A */
+    int top = 0, sum = 0;
+    for (int i = 0; i < POINTS; i++) { sum += level[i]; if (level[i] > level[top]) top = i; }
+    if (level[top] < sum / POINTS + 15) return -1;
+    /* A close transmitter maxes out the scale and gives a flat top, so take the middle of the hump:
+     * halfway between where the graph rises past three quarters of the peak and where it falls below again. */
+    int cut = level[top] * 3 / 4, from = top, to = top;
+    while (from > 0 && level[from - 1] > cut) from--;
+    while (to < POINTS - 1 && level[to + 1] > cut) to++;
+    int left = SCAN_START + 10 * from, right = SCAN_START + 10 * to;
+    if (from > 0) left -= 10 * (level[from] - cut) / (level[from] - level[from - 1]);
+    if (to < POINTS - 1) right += 10 * (level[to] - cut) / (level[to] - level[to + 1]);
+    int mean = (left + right) / 2;
+    int best = 0, least = 10000;
+    for (int c = 0; c < 48; c++) {
+        int d = mhz[c / 8][c % 8] - mean;
+        d = (d < 0 ? -d : d) + prefer[c / 8];
+        if (d < least) { least = d; best = c; }
+    }
+    return best;
+}
+
+/* The next channel up or down in frequency. */
+static int neighbour(int from, int dir)
+{
+    int f = mhz[from / 8][from % 8] * 48 + from, best = from, gap = 1 << 30;
+    for (int c = 0; c < 48; c++) {
+        int d = (mhz[c / 8][c % 8] * 48 + c - f) * dir;
+        if (d > 0 && d < gap) { gap = d; best = c; }
+    }
+    return best;
 }
 
 /* ---------- overlay chip: PA10 select, PA5 clock, PA6 data, highest bit first ---------- */
@@ -365,6 +453,63 @@ static void beep(void)                      /* a short chirp; always ends with t
     }
 }
 
+/* ---------- screens ---------- */
+static void title(int x, const char *t)     /* text cut out of a white bar */
+{
+    box(0, 0, 128, 11, 1);
+    for (int i = 0; t[i]; i++) {
+        int g = 0;
+        while (glyphs[g] && glyphs[g] != t[i]) g++;
+        for (int c = 0; c < 5; c++) {
+            uart_poll();
+            for (int r = 0; r < 7; r++) if (font[g][c] >> r & 1) px(x + i * 6 + c, 2 + r, 0);
+        }
+    }
+}
+
+static void draw_main(int band, int ch)
+{
+    title(22, "CUSTOM VRX 0.3");
+    char name[3] = { bands[band], (char)('1' + ch), 0 };
+    text(2, 14, name, 4);
+    number(60, 15, mhz[band][ch], 4, 2);
+    text(110, 22, "MHZ", 1);
+    text(60, 34, audio ? "AUDIO ON" : "AUDIO OFF", 1);
+    for (int n = 0; n < 2; n++) {           /* one signal bar per antenna */
+        int y = 46 + n * 10;
+        text(0, y, n ? "L" : "U", 1);
+        if (!rssi_ok) { text(12, y, "NO REPLY", 1); continue; }
+        frame(9, y - 1, 96, 9);
+        box(10, y, rssi[n] * 94 / 100, 7, 1);
+        number(109, y, (uint32_t)rssi[n], 3, 1);
+    }
+}
+
+static void draw_scan(int *pick, int follow)
+{
+    title(37, "BAND SCAN");
+    int best = strongest();
+    if (follow && sweeps && best >= 0) *pick = best;
+    if (follow && !sweeps) text(4, 13, "SCANNING", 1);
+    else if (follow && best < 0) text(4, 13, "NO SIGNAL", 1);
+    else {
+        char name[3] = { bands[*pick / 8], (char)('1' + *pick % 8), 0 };
+        text(4, 13, name, 1);
+        number(22, 13, mhz[*pick / 8][*pick % 8], 4, 1);
+        if (follow) text(58, 13, "STRONGEST", 1);
+        int x = 3 + (mhz[*pick / 8][*pick % 8] - SCAN_START) / 5;
+        for (int y = 22; y < 55; y += 2) px(x, y, 1);           /* dotted line at the chosen channel */
+    }
+    for (int i = 0; i < POINTS; i++) {      /* one bar per stop, 32 pixels = 100 */
+        int h = level[i] * 32 / 100;
+        box(2 + i * 2, 55 - h, 2, h, 1);
+    }
+    box(2, 55, 124, 1, 1);
+    box(2 + scan_at * 2, 54, 2, 3, 1);      /* where the sweep is now */
+    number(4, 57, SCAN_START, 4, 1);
+    number(100, 57, SCAN_START + 10 * (POINTS - 1), 4, 1);
+}
+
 /* ---------- the program ---------- */
 int main(void)
 {
@@ -387,41 +532,30 @@ int main(void)
     if (saved[0] == 0xA5 && saved[1] < 8 && saved[2] < 6) { ch = saved[1]; band = saved[2]; }
     tune(mhz[band][ch]);
 
+    int pick = 0, follow = 1;               /* scanner: chosen channel, and whether it follows the strongest */
     for (;;) {
         WDT_CMD = 0xAAAA;                   /* harmless if the watchdog is off */
         int k = pressed;
         pressed = NONE;
-        if (k == PRESS) audio = !audio;
-        if (k == RIGHT) band = band == 5 ? 0 : band + 1;
-        if (k == LEFT)  band = band == 0 ? 5 : band - 1;
-        if (k == UP)    ch = ch == 7 ? 0 : ch + 1;
-        if (k == DOWN)  ch = ch == 0 ? 7 : ch - 1;
-        if (k != NONE && k != PRESS) tune(mhz[band][ch]);
+        if (scanning) {
+            if (k == RIGHT || k == LEFT) { pick = neighbour(pick, k == RIGHT ? 1 : -1); follow = 0; }
+            if (k == UP) follow = 1;
+            if (k == PRESS && (!follow || (sweeps && strongest() >= 0))) { band = pick / 8; ch = pick % 8; }
+            if (k == PRESS || k == HOLD) { scanning = 0; rssi_ok = 0; tune(mhz[band][ch]); }
+        } else {
+            if (k == PRESS) audio = !audio;
+            if (k == RIGHT) band = band == 5 ? 0 : band + 1;
+            if (k == LEFT)  band = band == 0 ? 5 : band - 1;
+            if (k == UP)    ch = ch == 7 ? 0 : ch + 1;
+            if (k == DOWN)  ch = ch == 0 ? 7 : ch - 1;
+            if (k == HOLD)  { pick = band * 8 + ch; follow = 1; scan_begin(); }
+            else if (k != NONE && k != PRESS) tune(mhz[band][ch]);
+        }
         if (k != NONE) beep();
         audio_update();
-        rssi_update();
-
-        for (int i = 0; i < 1024; i++) fb[i] = 0;
-        box(0, 0, 128, 11, 1);
-        static const char title[] = "CUSTOM VRX 0.2";       /* text cut out of a white bar */
-        for (int i = 0; title[i]; i++) {
-            int g = 0;
-            while (glyphs[g] && glyphs[g] != title[i]) g++;
-            for (int c = 0; c < 5; c++) for (int r = 0; r < 7; r++) if (font[g][c] >> r & 1) px(22 + i * 6 + c, 2 + r, 0);
-        }
-        char name[3] = { bands[band], (char)('1' + ch), 0 };
-        text(2, 14, name, 4);
-        number(60, 15, mhz[band][ch], 4, 2);
-        text(110, 22, "MHZ", 1);
-        text(60, 34, audio ? "AUDIO ON" : "AUDIO OFF", 1);
-        for (int n = 0; n < 2; n++) {       /* one signal bar per antenna */
-            int y = 46 + n * 10;
-            text(0, y, n ? "L" : "U", 1);
-            if (!rssi_ok) { text(12, y, "NO REPLY", 1); continue; }
-            frame(9, y - 1, 96, 9);
-            box(10, y, rssi[n] * 94 / 100, 7, 1);
-            number(109, y, (uint32_t)rssi[n], 3, 1);
-        }
+        if (!scanning) rssi_update();
+        for (int i = 0; i < 1024; i++) { if (!(i & 63)) uart_poll(); fb[i] = 0; }
+        if (scanning) draw_scan(&pick, follow); else draw_main(band, ch);
         oled_show();
     }
 }
