@@ -3,6 +3,19 @@
   # OpenBee - Speedybee VRx Custom Firmware
 An Open Source rebuild of the Speedybee VRx Firmware, allowing for custom changes, new features, and bugfixes that may never of been in the original firmware.
 
+## A Quick Overview
+
+| Screen Name    	| Image                                                    	|
+|----------------	|----------------------------------------------------------	|
+| Startup Screen 	| <img src="https://raw.githubusercontent.com/Caboosh/OpenBee/refs/heads/main/screenshots/start-up.png" width="350"/>                   	|
+| Home Screen    	| <img src="https://raw.githubusercontent.com/Caboosh/OpenBee/refs/heads/main/screenshots/home.png" width="350"/>                   	|
+| Menu System    	| <img src="https://raw.githubusercontent.com/Caboosh/OpenBee/refs/heads/main/screenshots/menu-4-audio.png" width="350"/>         	|
+| Band Scanner   	| <img src="https://raw.githubusercontent.com/Caboosh/OpenBee/refs/heads/main/screenshots/band-scan-2-strongest.png" width="350"/>	|
+| Quad Finder    	| <img src="https://raw.githubusercontent.com/Caboosh/OpenBee/refs/heads/main/screenshots/finder.png" width="350"/>                	|
+
+An In-Depth look can be found on the wiki.
+
+
 # Installation
 ## Via the Updater
 
