@@ -1,3 +1,4 @@
+![OpenBee Custom VRx Firmware](./logo/openbee-logo.svg)
 
   # OpenBee - Speedybee VRx Custom Firmware
 An Open Source rebuild of the Speedybee VRx Firmware, allowing for custom changes, new features, and bugfixes that may never of been in the original firmware.
@@ -25,7 +26,7 @@ cd openbee-vrx
 sh build.sh
 ```
 
-This creates `openbee-vrx.hex`, the file you flash. All the firmware code is in `main.c`, and `link.ld` sets where it goes in the chip's memory.
+This creates `openbee-vrx.hex`, the file you flash. The firmware code is in `main.c`, the font is in `font.h`, and `link.ld` sets where it goes in the chip's memory. To change the font, edit `tools/font.py` and run `python3 tools/font.py`, which rebuilds `font.h`.
 
 ### Testing without a receiver
 

@@ -649,38 +649,64 @@ static void box(int x, int y, int w, int h, int on)
 {
     for (int j = 0; j < h; j++) { poll(); uart_poll(); for (int i = 0; i < w; i++) px(x + i, y + j, on); }
 }
-static void frame(int x, int y, int w, int h) { box(x, y, w, h, 1); box(x + 1, y + 1, w - 2, h - 2, 0); }
 
-/* 5x7 font, one byte per column, lowest bit at the top */
-static const char glyphs[] = " .:-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-static const uint8_t font[][5] = {
-    {0,0,0,0,0},{0,0x60,0x60,0,0},{0,0x36,0x36,0,0},{8,8,8,8,8},
-    {0x3E,0x51,0x49,0x45,0x3E},{0,0x42,0x7F,0x40,0},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
-    {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{1,0x71,9,5,3},
-    {0x36,0x49,0x49,0x49,0x36},{6,0x49,0x49,0x29,0x1E},
-    {0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},{0x7F,0x41,0x41,0x22,0x1C},
-    {0x7F,0x49,0x49,0x49,0x41},{0x7F,9,9,9,1},{0x3E,0x41,0x49,0x49,0x7A},{0x7F,8,8,8,0x7F},{0,0x41,0x7F,0x41,0},
-    {0x20,0x40,0x41,0x3F,1},{0x7F,8,0x14,0x22,0x41},{0x7F,0x40,0x40,0x40,0x40},{0x7F,2,0x0C,2,0x7F},{0x7F,4,8,0x10,0x7F},
-    {0x3E,0x41,0x41,0x41,0x3E},{0x7F,9,9,9,6},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,9,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},
-    {1,1,0x7F,1,1},{0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},{0x63,0x14,8,0x14,0x63},
-    {7,8,0x70,8,7},{0x61,0x51,0x49,0x45,0x43},
-};
-static void text(int x, int y, const char *s, int scale)
+/* Our own font in three sizes, made by tools/font.py. The big one has only digits and band letters. */
+struct font { const char *letters; const void *rows; uint8_t w, h, bytes; };
+#include "font.h"
+static int step(char c, const struct font *f) { return f->w + (f->w > 7 ? 2 : 1) - (f->w == 7 && c == ' ' ? 3 : 0); }
+static int width(const char *s, const struct font *f) { int w = 0; while (*s) w += step(*s++, f); return w - (f->w > 7 ? 2 : 1); }
+static void text(int x, int y, const char *s, const struct font *f, int on)
 {
-    for (; *s; s++, x += 6 * scale) {
+    for (; *s; x += step(*s++, f)) {
         int g = 0;
-        while (glyphs[g] && glyphs[g] != *s) g++;
-        if (!glyphs[g]) g = 0;
-        for (int c = 0; c < 5; c++) for (int r = 0; r < 7; r++)
-            if (font[g][c] >> r & 1) box(x + c * scale, y + r * scale, scale, scale, 1);
+        while (f->letters[g] && f->letters[g] != *s) g++;
+        if (!f->letters[g]) continue;
+        for (int r = 0; r < f->h; r++) {
+            int i = g * f->h + r;
+            uint32_t bits = f->bytes == 1 ? ((const uint8_t *)f->rows)[i] : ((const uint16_t *)f->rows)[i];
+            if (!(r & 3)) { poll(); uart_poll(); }
+            for (int c = x; bits; bits >>= 1, c++) if (bits & 1) px(c, y + r, on);
+        }
     }
 }
-static void number(int x, int y, uint32_t v, int digits, int scale)
+static void number(int x, int y, uint32_t v, int digits, const struct font *f)
 {
     char b[11];
     b[digits] = 0;
     for (int i = digits - 1; i >= 0; i--, v /= 10) b[i] = '0' + v % 10;
-    text(x, y, b, scale);
+    text(x, y, b, f, 1);
+}
+static void reading(int right, int y, int v, const struct font *f)     /* up to 3 digits against the right edge, no leading zeros */
+{
+    int digits = v > 99 ? 3 : v > 9 ? 2 : 1;
+    number(right - digits * step('0', f) + 1 + (f->w > 7), y, (uint32_t)v, digits, f);
+}
+static void picture(int x, int y, const uint16_t *rows, int h, int on)
+{
+    for (int r = 0; r < h; r++) for (int i = 0; i < 16; i++) if (rows[r] >> i & 1) px(x + i, y + r, on);
+}
+static void hexagon(int x, int y, int w, int h, int on)        /* a honeycomb cell, points at the left and right */
+{
+    for (int r = 0; r < h; r++) {
+        int from_middle = 2 * r - (h - 1), in = (from_middle < 0 ? -from_middle : from_middle) * 3 / 10;
+        box(x + in, y + r, w - 2 * in, 1, on);
+    }
+}
+static void tag(int x, int y, int w, int h)         /* a filled box with its corners off */
+{
+    box(x, y, w, h, 1);
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 2 - i; j++) {
+        px(x + i, y + j, 0); px(x + w - 1 - i, y + j, 0); px(x + i, y + h - 1 - j, 0); px(x + w - 1 - i, y + h - 1 - j, 0);
+    }
+}
+/* A signal bar made of slanted blocks. Empty ones show as a dot on the bottom line. */
+static void blocks(int x, int y, int w, int h, int size, int v)
+{
+    int n = w / size;
+    for (int i = 0; i < n; i++) {
+        int lit = v * n >= 100 * i + 50;
+        for (int r = lit ? 0 : h - 1; r < h; r++) box(x + i * size + (h - 1 - r) / 3, y + r, lit ? size - 2 : 2, 1, 1);
+    }
 }
 
 static void beep(void)                      /* a short chirp; always ends with the pin low */
@@ -693,62 +719,81 @@ static void beep(void)                      /* a short chirp; always ends with t
 }
 
 /* ---------- screens ---------- */
-static void title(const char *t)            /* text cut out of a white bar, centred */
+#define VERSION "0.10"
+static void heading(const char *left, const char *right)
 {
-    int x = 64;
-    for (int i = 0; t[i]; i++) x -= 3;
-    box(0, 0, 128, 11, 1);
-    for (int i = 0; t[i]; i++) {
-        int g = 0;
-        while (glyphs[g] && glyphs[g] != t[i]) g++;
-        for (int c = 0; c < 5; c++) {
-            uart_poll();
-            for (int r = 0; r < 7; r++) if (font[g][c] >> r & 1) px(x + i * 6 + c, 2 + r, 0);
-        }
+    text(1, 0, left, &small, 1);
+    text(127 - width(right, &small), 0, right, &small, 1);
+    for (int x = 0; x < 128; x += 2) px(x, 9, 1);
+}
+
+static const uint16_t icon_speaker[] = { 0x10, 0x98, 0x11C, 0x15F, 0x15F, 0x15F, 0x11C, 0x98, 0x10 };
+static const uint16_t icon_muted[] = { 0x10, 0x18, 0x45C, 0x2DF, 0x11F, 0x2DF, 0x45C, 0x18, 0x10 };
+static const uint16_t icon_locked[] = { 0x38, 0x44, 0x44, 0xFE, 0xFE, 0xEE, 0xEE, 0xFE, 0xFE };
+static const uint16_t icon_open[] = { 0x38, 0x44, 0x40, 0xFE, 0xFE, 0xEE, 0xEE, 0xFE, 0xFE };
+
+static void draw_signal(int y, int size, int h)     /* one bar per antenna, upper first */
+{
+    for (int n = 0; n < 2; n++, y += h + 2) {
+        text(1, y + (h - 7) / 2, n ? "L" : "U", &small, 1);
+        if (!rssi_ok) { text(12, y + (h - 7) / 2, "NO REPLY", &small, 1); continue; }
+        blocks(10, y, 98, h, size, rssi[n]);
+        reading(127, y + (h - 7) / 2, rssi[n], &small);
     }
+}
+
+static void draw_splash(void)
+{
+    hexagon(49, 2, 30, 26, 1);              /* three cells of honeycomb */
+    hexagon(52, 5, 24, 20, 0);
+    hexagon(23, 15, 30, 26, 1);
+    hexagon(75, 15, 30, 26, 1);
+    hexagon(78, 18, 24, 20, 0);
+    text(36, 43, "OPENBEE", &medium, 1);
+    text(64 - width("VERSION " VERSION, &small) / 2, 57, "VERSION " VERSION, &small, 1);
 }
 
 static void draw_main(int band, int ch, const char *note)
 {
-    title(locked ? "LOCKED" : "OPENBEE 0.9");
     char name[3] = { bands[band], (char)('1' + ch), 0 };
-    text(2, 14, name, 4);
-    number(60, 15, mhz[band][ch], 4, 2);
-    text(110, 22, "MHZ", 1);
-    text(60, 34, note ? note : audio ? "AUDIO ON" : "AUDIO OFF", 1);
-    for (int n = 0; n < 2; n++) {           /* one signal bar per antenna */
-        int y = 46 + n * 10;
-        text(0, y, n ? "L" : "U", 1);
-        if (!rssi_ok) { text(12, y, "NO REPLY", 1); continue; }
-        frame(9, y - 1, 96, 9);
-        box(10, y, rssi[n] * 94 / 100, 7, 1);
-        number(109, y, (uint32_t)rssi[n], 3, 1);
+    /* the channel in a honeycomb cell, frequency beside it */
+    hexagon(0, 0, 54, 42, 1);
+    text(10, 8, name, &big, 0);
+    number(57, 0, mhz[band][ch], 4, &big);
+    if (note) { tag(57, 29, 70, 13); text(92 - width(note, &small) / 2, 32, note, &small, 0); }
+    else {
+        text(58, 32, "MHZ", &small, 1);
+        picture(101, 31, locked ? icon_locked : icon_open, 9, 1);
+        picture(115, 31, audio ? icon_speaker : icon_muted, 9, 1);
     }
+    draw_signal(45, 6, 8);
 }
 
 static void draw_scan(int *pick, int follow)
 {
-    title("BAND SCAN");
     int best = strongest();
     if (follow && sweeps && best >= 0) *pick = best;
-    if (follow && !sweeps) text(4, 13, "SCANNING", 1);
-    else if (follow && best < 0) text(4, 13, "NO SIGNAL", 1);
+    if (follow && (!sweeps || best < 0)) heading("BAND SCAN", sweeps ? "NO SIGNAL" : "SCANNING");
     else {
         char name[3] = { bands[*pick / 8], (char)('1' + *pick % 8), 0 };
-        text(4, 13, name, 1);
-        number(22, 13, mhz[*pick / 8][*pick % 8], 4, 1);
-        if (follow) text(58, 13, "STRONGEST", 1);
+        tag(0, 0, 21, 15);
+        text(3, 2, name, &medium, 0);
+        number(25, 2, mhz[*pick / 8][*pick % 8], 4, &medium);
+        text(127 - width(follow ? "STRONGEST" : "CHOSEN", &small), 4, follow ? "STRONGEST" : "CHOSEN", &small, 1);
         int x = 3 + (mhz[*pick / 8][*pick % 8] - SCAN_START) / 5;
-        for (int y = 22; y < 55; y += 2) px(x, y, 1);           /* dotted line at the chosen channel */
+        for (int i = 0; i < 3; i++) box(x - 2 + i, 17 + i, 5 - 2 * i, 1, 1);    /* an arrow at the chosen channel */
+        for (int y = 21; y < 55; y += 2) px(x, y, 1);
     }
     for (int i = 0; i < POINTS; i++) {      /* one bar per stop, 32 pixels = 100 */
         int h = level[i] * 32 / 100;
-        box(2 + i * 2, 55 - h, 2, h, 1);
+        box(2 + i * 2, 54 - h, 1, h, 1);
     }
-    box(2, 55, 124, 1, 1);
-    box(2 + scan_at * 2, 54, 2, 3, 1);      /* where the sweep is now */
-    number(4, 57, SCAN_START, 4, 1);
-    number(100, 57, SCAN_START + 10 * (POINTS - 1), 4, 1);
+    for (int f = 5400; f < 5950; f += 100) px(3 + (f - SCAN_START) / 5, 55, 1);     /* a tick every 100 MHz */
+    box(2, 54, 124, 1, 1);
+    box(2 + scan_at * 2, 53, 2, 3, 1);      /* where the sweep is now */
+    number(2, 57, SCAN_START, 4, &small);
+    number(103, 57, SCAN_START + 10 * (POINTS - 1), 4, &small);
+    text(56, 57, "MHZ", &small, 1);
 }
 
 static const char *const items[] = { "BAND SCAN", "FINDER", "LOCK", "AUDIO", "GOGGLE TEXT", "SIGNAL BARS", "BAR LENGTH", "EXIT" };
@@ -760,31 +805,34 @@ static const char *item_value(int i)
         : i == M_LENGTH ? long_bars ? "LONG" : "SHORT" : "";
 }
 
-#define MENU_LINES 6                        /* what fits on the screen */
+/* The chosen line is large and stays in the middle; the list goes round it, two lines above and two below. */
 static void draw_menu(int at, const char *note)
 {
-    title(note ? note : "MENU");
-    int first = at < MENU_LINES ? 0 : at - MENU_LINES + 1;      /* scroll when the line is further down */
-    for (int i = 0; i < MENU_LINES; i++) {
-        text(4, 14 + i * 8, items[first + i], 1);
-        text(88, 14 + i * 8, item_value(first + i), 1);
+    char place[4] = { (char)('1' + at), '/', '0' + M_COUNT, 0 };
+    heading(note ? note : "MENU", place);
+    for (int d = -2; d <= 2; d++) {
+        int i = (at + d + M_COUNT) % M_COUNT, y = d < 0 ? 29 + d * 9 : 39 + d * 9;
+        const char *v = item_value(i);
+        if (!d) {
+            tag(0, 29, 128, 17);
+            text(3, 32, items[i], &medium, 0);
+            text(126 - width(v, &small), 34, v, &small, 0);
+        } else {
+            text(3, y, items[i], &small, 1);
+            text(126 - width(v, &small), y, v, &small, 1);
+        }
     }
-    at -= first;
-    for (int y = 13 + at * 8; y < 22 + at * 8; y++) for (int x = 0; x < 128; x++) fb[y / 8 * 128 + x] ^= 1 << (y & 7);
-    box(126, 13, 2, 50, 0);                 /* scroll bar */
-    box(126, 13 + first * 50 / M_COUNT, 2, MENU_LINES * 50 / M_COUNT + 1, 1);
 }
 
 static void draw_finder(void)
 {
-    title("FINDER");
+    heading("FINDER", "");
     for (int n = 0; n < 2; n++) {
-        int y = 16 + n * 24;
-        text(0, y + 4, n ? "L" : "U", 2);
-        if (!rssi_ok) { text(20, y + 7, "NO REPLY", 1); continue; }
-        frame(14, y, 74, 20);
-        box(16, y + 2, rssi[n] * 70 / 100, 16, 1);
-        number(91, y + 3, (uint32_t)rssi[n], 3, 2);
+        int y = 13 + n * 27;
+        text(1, y + 7, n ? "L" : "U", &medium, 1);
+        if (!rssi_ok) { text(14, y + 9, "NO REPLY", &small, 1); continue; }
+        blocks(12, y, 50, 24, 10, rssi[n]);
+        reading(127, y - 1, rssi[n], &big);
     }
 }
 
@@ -931,6 +979,7 @@ int main(void)
         if (page == SCAN) { draw_scan(&pick, follow); if (visible) osd_scan(pick, follow); }
         else if (page == MENU) { draw_menu(at, note); if (visible) osd_menu(at, note); }
         else if (page == FINDER) { draw_finder(); if (visible) { osd_text(3, 12, "FINDER"); osd_bars(5); } }
+        else if (!changed && millis() < 2000) draw_splash();      /* until the first button press */
         else { draw_main(band, ch, note); if (visible) osd_channel(band * 8 + ch, note); }
         if (!visible && live_bars) osd_live_bars();
         osd_update(visible);
